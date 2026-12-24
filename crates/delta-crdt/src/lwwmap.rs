@@ -1,0 +1,419 @@
+//! Causal Last-Writer-Wins Map (`LWW-Map`) delta-state CRDT.
+//!
+//! Modeled as a causal `DotMap<K, DotFun<LwwValue<V>>>`:
+//! - **Causal-Overwrite:** a causally subsequent `put` supersedes all locally
+//!   observed dots for that key regardless of local clock skew.
+//! - **LWW Concurrent Resolution:** concurrent writes to the same key remain
+//!   tracked until superseded and resolve deterministically on read by total
+//!   order `(timestamp, dot.replica(), dot.seq(), value)`.
+//! - **Observed-Remove with Zero Tombstones:** `remove(&k)` retires observed
+//!   dots into the [`CausalContext`], guaranteeing strict join-semilattice
+//!   associativity even under concurrent writes and deletions.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::borrow::Borrow;
+
+use crate::context::{CausalContext, ContextError};
+use crate::dot::{Dot, ReplicaId};
+use crate::map::OrderedMap;
+use crate::wire::{WireAtom, WireDecode, WireEncode, WireError, WireReader, WireTag, WireWriter};
+use crate::{CausalDigest, DeltaCrdt, JoinSemilattice};
+
+/// Timestamped value stored inside an [`LwwMap`] dot entry.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LwwValue<V> {
+    /// Logical or wall-clock timestamp used to break ties among concurrent writes.
+    pub timestamp: u64,
+    /// Stored value payload.
+    pub value: V,
+}
+
+type DotValues<V> = Vec<(Dot, LwwValue<V>)>;
+
+/// Causal Last-Writer-Wins Map with Observed-Remove semantics and zero tombstones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LwwMap<K: Ord, V> {
+    entries: OrderedMap<K, DotValues<V>>,
+    ctx: CausalContext,
+}
+
+impl<K: Ord, V> Default for LwwMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Ord, V> LwwMap<K, V> {
+    /// Creates an empty `LWW-Map` (bottom element).
+    pub fn new() -> Self {
+        Self {
+            entries: OrderedMap::new(),
+            ctx: CausalContext::new(),
+        }
+    }
+
+    /// Returns the number of live keys in the map.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the map has no live keys.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns `true` if `key` is currently present in the map.
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.entries.contains_key(key)
+    }
+
+    /// Iterates over live keys in strictly ascending order.
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &K> + DoubleEndedIterator {
+        self.entries.keys()
+    }
+
+    /// Returns all currently live concurrent `(Dot, LwwValue<V>)` entries for `key`.
+    pub fn concurrent_values<Q>(&self, key: &Q) -> &[(Dot, LwwValue<V>)]
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.entries.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns a reference to the replica's observed [`CausalContext`].
+    pub fn context(&self) -> &CausalContext {
+        &self.ctx
+    }
+
+    /// Returns the number of tombstones stored (always `0` for `LWW-Map`).
+    pub fn tombstone_count(&self) -> usize {
+        0
+    }
+
+    fn live_context(&self) -> CausalContext {
+        let mut live = CausalContext::new();
+        for dot_vals in self.entries.values() {
+            for (dot, _) in dot_vals {
+                live.insert_dot(*dot);
+            }
+        }
+        live
+    }
+}
+
+impl<K: Ord, V: Ord> LwwMap<K, V> {
+    /// Returns the winning `(Dot, &LwwValue<V>)` entry for `key`, if present.
+    pub fn get_entry<Q>(&self, key: &Q) -> Option<(Dot, &LwwValue<V>)>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        let vals = self.entries.get(key)?;
+        select_lww_winner(vals)
+    }
+
+    /// Returns the winning value for `key`, if present.
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.get_entry(key).map(|(_, lv)| &lv.value)
+    }
+
+    /// Iterates over `(key, winning_value)` pairs in strictly ascending key order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
+        self.entries
+            .iter()
+            .filter_map(|(k, vals)| select_lww_winner(vals).map(|(_, lv)| (k, &lv.value)))
+    }
+}
+
+impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
+    /// Sets `key` to `value` with `timestamp` on behalf of `replica`, returning
+    /// the minimal delta.
+    ///
+    /// Causally supersedes all locally observed dots for `key`.
+    pub fn put(
+        &mut self,
+        replica: ReplicaId,
+        key: K,
+        value: V,
+        timestamp: u64,
+    ) -> Result<Self, ContextError> {
+        let dot = self.ctx.next_dot(replica)?;
+        let lv = LwwValue { timestamp, value };
+        let mut delta_ctx = CausalContext::from_dot(dot);
+        if let Some(old_entries) = self.entries.insert(key.clone(), vec![(dot, lv.clone())]) {
+            for (old_dot, _) in old_entries {
+                delta_ctx.insert_dot(old_dot);
+            }
+        }
+        let mut delta_entries = OrderedMap::with_capacity(1);
+        delta_entries.insert(key, vec![(dot, lv)]);
+        Ok(Self {
+            entries: delta_entries,
+            ctx: delta_ctx,
+        })
+    }
+
+    /// Removes `key` by retiring all locally observed dots for `key`, returning
+    /// the minimal delta (or bottom if `key` was absent).
+    #[must_use]
+    pub fn remove<Q>(&mut self, key: &Q) -> Self
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        let Some(old_entries) = self.entries.remove(key) else {
+            return Self::bottom();
+        };
+        let mut delta_ctx = CausalContext::new();
+        for (dot, _) in old_entries {
+            delta_ctx.insert_dot(dot);
+        }
+        Self {
+            entries: OrderedMap::new(),
+            ctx: delta_ctx,
+        }
+    }
+
+    /// Removes all locally observed keys, returning the minimal delta.
+    #[must_use]
+    pub fn clear(&mut self) -> Self {
+        if self.entries.is_empty() {
+            return Self::bottom();
+        }
+        let delta_ctx = self.live_context();
+        self.entries.clear();
+        Self {
+            entries: OrderedMap::new(),
+            ctx: delta_ctx,
+        }
+    }
+
+    /// Computes a sound delta given only a peer's observed [`CausalContext`].
+    #[must_use]
+    pub fn delta_since_context(&self, peer_ctx: &CausalContext) -> Self {
+        let my_live = self.live_context();
+        let mut delta_entries = OrderedMap::new();
+        for (key, vals) in &self.entries {
+            let unseen: Vec<(Dot, LwwValue<V>)> = vals
+                .iter()
+                .filter(|(d, _)| !peer_ctx.contains(*d))
+                .cloned()
+                .collect();
+            if !unseen.is_empty() {
+                delta_entries.insert(key.clone(), unseen);
+            }
+        }
+        let shared_live = my_live.intersect(peer_ctx);
+        Self {
+            entries: delta_entries,
+            ctx: self.ctx.difference(&shared_live),
+        }
+    }
+}
+
+impl<K: Ord + Clone, V: Ord + Clone> JoinSemilattice for LwwMap<K, V> {
+    fn bottom() -> Self {
+        Self::new()
+    }
+
+    fn is_bottom(&self) -> bool {
+        self.entries.is_empty() && self.ctx.is_empty()
+    }
+
+    fn join(&mut self, other: &Self) {
+        if other.is_bottom() {
+            return;
+        }
+        let disjoint = self.ctx.is_disjoint(&other.ctx);
+        if !disjoint {
+            self.entries.retain(|key, self_vals| {
+                let other_vals = other.entries.get(key);
+                self_vals.retain_mut(|(d, self_lv)| {
+                    if let Some(ov) = other_vals {
+                        if let Ok(idx) = ov.binary_search_by_key(d, |&(od, _)| od) {
+                            if ov[idx].1 > *self_lv {
+                                *self_lv = ov[idx].1.clone();
+                            }
+                            return true;
+                        }
+                    }
+                    !other.ctx.contains(*d)
+                });
+                !self_vals.is_empty()
+            });
+        }
+
+        for (key, other_vals) in &other.entries {
+            if disjoint {
+                if let Some(self_vals) = self.entries.get_mut(key) {
+                    merge_sorted_dot_values(self_vals, other_vals);
+                } else {
+                    self.entries.insert(key.clone(), other_vals.clone());
+                }
+            } else {
+                let mut added: Vec<(Dot, LwwValue<V>)> = Vec::new();
+                for (d, lv) in other_vals {
+                    if !self.ctx.contains(*d) {
+                        added.push((*d, lv.clone()));
+                    }
+                }
+                if !added.is_empty() {
+                    if let Some(self_vals) = self.entries.get_mut(key) {
+                        merge_sorted_dot_values(self_vals, &added);
+                    } else {
+                        self.entries.insert(key.clone(), added);
+                    }
+                }
+            }
+        }
+
+        self.ctx.join(&other.ctx);
+    }
+}
+
+impl<K: Ord + Clone, V: Ord + Clone> DeltaCrdt for LwwMap<K, V> {
+    type Digest = CausalDigest;
+
+    fn digest(&self) -> Self::Digest {
+        CausalDigest {
+            ctx: self.ctx.clone(),
+            live: self.live_context(),
+        }
+    }
+
+    fn delta_since(&self, peer: &Self::Digest) -> Self {
+        let my_live = self.live_context();
+        let mut delta_entries = OrderedMap::new();
+        for (key, vals) in &self.entries {
+            let unseen: Vec<(Dot, LwwValue<V>)> = vals
+                .iter()
+                .filter(|(d, _)| !peer.ctx.contains(*d))
+                .cloned()
+                .collect();
+            if !unseen.is_empty() {
+                delta_entries.insert(key.clone(), unseen);
+            }
+        }
+        let retired_locally = self.ctx.difference(&my_live);
+        let peer_deletes = peer.live.intersect(&retired_locally);
+        let delta_ctx = self.ctx.difference(&peer.ctx).union(&peer_deletes);
+        Self {
+            entries: delta_entries,
+            ctx: delta_ctx,
+        }
+    }
+}
+
+impl<K: Ord + WireAtom, V: WireAtom> WireEncode for LwwMap<K, V> {
+    const WIRE_TAG: WireTag = WireTag::LwwMap;
+
+    fn encode_body(&self, w: &mut WireWriter) -> Result<(), WireError> {
+        self.ctx.encode_body(w)?;
+        w.write_usize(self.entries.len())?;
+        for (key, vals) in &self.entries {
+            key.encode_atom(w)?;
+            w.write_usize(vals.len())?;
+            for (dot, lv) in vals {
+                w.write_dot(*dot)?;
+                w.write_u64(lv.timestamp)?;
+                lv.value.encode_atom(w)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<K: Ord + WireAtom, V: WireAtom> WireDecode for LwwMap<K, V> {
+    fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let ctx = CausalContext::decode_body(r)?;
+        // Minimum per key: key(MIN) + val_len(1) + 1 entry(dot(2) + ts(1) + val(MIN)).
+        let min_entry = K::MIN_WIRE_BYTES
+            .saturating_add(4)
+            .saturating_add(V::MIN_WIRE_BYTES);
+        let key_count = r.read_len(min_entry)?;
+        let mut raw_entries: Vec<(K, DotValues<V>)> = Vec::with_capacity(key_count);
+        let mut seen_live = CausalContext::new();
+
+        for _ in 0..key_count {
+            let key = K::decode_atom(r)?;
+            if let Some((prev_key, _)) = raw_entries.last() {
+                if &key <= prev_key {
+                    return Err(WireError::InvalidData);
+                }
+            }
+            let val_count = r.read_len(V::MIN_WIRE_BYTES.saturating_add(3))?;
+            if val_count == 0 {
+                return Err(WireError::InvalidData);
+            }
+            let mut vals = Vec::with_capacity(val_count);
+            let mut prev_dot: Option<Dot> = None;
+            for _ in 0..val_count {
+                let dot = r.read_dot()?;
+                if let Some(pd) = prev_dot {
+                    if dot <= pd {
+                        return Err(WireError::InvalidData);
+                    }
+                }
+                if !ctx.contains(dot) || !seen_live.insert_dot(dot) {
+                    return Err(WireError::InvalidData);
+                }
+                let timestamp = r.read_u64()?;
+                let value = V::decode_atom(r)?;
+                prev_dot = Some(dot);
+                vals.push((dot, LwwValue { timestamp, value }));
+            }
+            raw_entries.push((key, vals));
+        }
+
+        Ok(Self {
+            entries: OrderedMap::from_sorted_unique(raw_entries),
+            ctx,
+        })
+    }
+}
+
+fn select_lww_winner<V: Ord>(vals: &[(Dot, LwwValue<V>)]) -> Option<(Dot, &LwwValue<V>)> {
+    let mut iter = vals.iter();
+    let first = iter.next()?;
+    let (mut best_dot, mut best_lv) = (first.0, &first.1);
+    for (dot, lv) in iter {
+        let key_cur = (lv.timestamp, dot.replica(), dot.seq(), &lv.value);
+        let key_best = (
+            best_lv.timestamp,
+            best_dot.replica(),
+            best_dot.seq(),
+            &best_lv.value,
+        );
+        if key_cur > key_best {
+            best_dot = *dot;
+            best_lv = lv;
+        }
+    }
+    Some((best_dot, best_lv))
+}
+
+fn merge_sorted_dot_values<V: Ord + Clone>(
+    dst: &mut Vec<(Dot, LwwValue<V>)>,
+    src: &[(Dot, LwwValue<V>)],
+) {
+    for (dot, lv) in src {
+        match dst.binary_search_by_key(dot, |&(d, _)| d) {
+            Ok(idx) => {
+                if *lv > dst[idx].1 {
+                    dst[idx].1 = lv.clone();
+                }
+            }
+            Err(idx) => dst.insert(idx, (*dot, lv.clone())),
+        }
+    }
+}

@@ -6,16 +6,17 @@
 //! decentralized tombstone compaction, and a bounded canonical binary wire codec.
 //!
 //! ```
-//! use delta_crdt::{CausalContext, Dot, JoinSemilattice};
+//! use delta_crdt::{AwOrSet, DeltaCrdt, JoinSemilattice};
 //!
-//! let mut a = CausalContext::new();
-//! let d1 = a.next_dot(1).unwrap();
-//! let mut b = CausalContext::from_dot(Dot::new(1, 3).unwrap());
-//! b.insert_dot(Dot::new(1, 2).unwrap());
-//! a.join(&b);
-//! assert_eq!(d1.seq(), 1);
-//! assert_eq!(a.contiguous_prefix(1), 3);
-//! assert_eq!(a.interval_count(), 1);
+//! let mut a = AwOrSet::<String>::new();
+//! let mut b = AwOrSet::<String>::new();
+//! let d1 = a.insert(1, "hello".to_string()).unwrap();
+//! b.join(&d1);
+//! let _ = a.remove("hello");
+//! let delta = a.delta_since(&b.digest());
+//! b.join(&delta);
+//! assert_eq!(a, b);
+//! assert!(b.is_empty());
 //! ```
 
 #![no_std]
@@ -23,16 +24,22 @@
 
 extern crate alloc;
 
+pub mod aworset;
 pub mod buffer;
 pub mod context;
 pub mod dot;
+pub mod lwwmap;
 pub mod map;
+pub mod mvreg;
 pub mod wire;
 
+pub use aworset::AwOrSet;
 pub use buffer::{DEFAULT_MAX_BUFFER_ENTRIES, DeltaBuffer};
 pub use context::{CausalContext, ContextError};
 pub use dot::{Dot, ReplicaId};
+pub use lwwmap::{LwwMap, LwwValue};
 pub use map::OrderedMap;
+pub use mvreg::MvRegister;
 pub use wire::{
     MAX_COLLECTION_LEN, MAX_STRING_BYTES, MAX_WIRE_BYTES, WIRE_MAGIC, WIRE_VERSION, WireAtom,
     WireDecode, WireEncode, WireError, WireReader, WireTag, WireWriter,

@@ -277,6 +277,27 @@ impl CausalContext {
         Self { entries: out }
     }
 
+    /// Returns `true` iff `self` and `other` share no dots (`self ∩ other == ∅`).
+    pub fn is_disjoint(&self, other: &Self) -> bool {
+        let (mut i, mut j) = (0, 0);
+        while i < self.entries.len() && j < other.entries.len() {
+            let (ra, ia) = &self.entries[i];
+            let (rb, ib) = &other.entries[j];
+            match ra.cmp(rb) {
+                core::cmp::Ordering::Less => i += 1,
+                core::cmp::Ordering::Greater => j += 1,
+                core::cmp::Ordering::Equal => {
+                    if !intervals_disjoint(ia, ib) {
+                        return false;
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        true
+    }
+
     /// Returns `true` iff every dot in `self` is also present in `other`.
     pub fn is_subset_of(&self, other: &Self) -> bool {
         let (mut i, mut j) = (0, 0);
@@ -495,6 +516,20 @@ fn diff_intervals(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+fn intervals_disjoint(left: &[(u64, u64)], right: &[(u64, u64)]) -> bool {
+    let (mut idx_l, mut idx_r) = (0, 0);
+    while idx_l < left.len() && idx_r < right.len() {
+        if left[idx_l].1 < right[idx_r].0 {
+            idx_l += 1;
+        } else if right[idx_r].1 < left[idx_l].0 {
+            idx_r += 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_subset_intervals(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
