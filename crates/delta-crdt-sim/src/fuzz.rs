@@ -155,8 +155,8 @@ fn run_single_semilattice_trial(rng: &mut SimRng) {
                     .map(|idx| fugues[idx].stability_report((idx as u64) + 1))
                     .collect();
                 for tr in &mut trackers {
-                    for rep_msg in &reports {
-                        tr.observe(rep_msg);
+                    for (sender, rep_msg) in (1u64..).zip(&reports) {
+                        tr.observe_from(sender, rep_msg);
                     }
                 }
                 let gc = fugues[p].compact_tombstones(&trackers[p]);

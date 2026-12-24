@@ -1,0 +1,344 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  DeltaCrdtError,
+  DeltaCrdtInstanceDeadError,
+  DeltaCrdtRuntime,
+  MAX_INPUT_BYTES,
+  WasmErrorCode,
+} from "../src/index.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const WASM_PATH =
+  process.env["DELTA_CRDT_WASM_PATH"] ??
+  resolve(
+    __dirname,
+    "../../../target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm",
+  );
+
+/** Generous per-payload budget; the pre-fix module took 3.5 s to 348 s. */
+const BUDGET_MS = 5_000;
+
+async function loadRuntime(): Promise<DeltaCrdtRuntime> {
+  return DeltaCrdtRuntime.instantiate(await readFile(WASM_PATH));
+}
+
+/** Minimal `DCRD` v1 wire builder (canonical LEB128). */
+class Wire {
+  readonly bytes: number[] = [];
+
+  constructor(tag: number) {
+    this.bytes.push(0x44, 0x43, 0x52, 0x44, 0x01, tag);
+  }
+
+  u8(v: number): this {
+    this.bytes.push(v);
+    return this;
+  }
+
+  uleb(v: number): this {
+    let x = v;
+    do {
+      let b = x % 128;
+      x = Math.floor(x / 128);
+      if (x > 0) b |= 0x80;
+      this.bytes.push(b);
+    } while (x > 0);
+    return this;
+  }
+
+  dot(r: number, s: number): this {
+    return this.uleb(r).uleb(s);
+  }
+
+  optDot(d: [number, number] | null): this {
+    return d === null ? this.u8(0) : this.u8(1).dot(d[0], d[1]);
+  }
+
+  /** Context of single-dot `(r, 1)` ranges for `replicas` (ascending). */
+  ctxSingles(replicas: number[]): this {
+    this.uleb(replicas.length);
+    for (const r of replicas) this.uleb(r).uleb(1).uleb(1).uleb(1);
+    return this;
+  }
+
+  /** Context `{(r, lo..=hi)}` for the listed per-replica sorted seqs. */
+  ctxRuns(runs: Map<number, number[]>): this {
+    const replicas = [...runs.keys()].sort((a, b) => a - b);
+    this.uleb(replicas.length);
+    for (const r of replicas) {
+      const seqs = runs.get(r)!.slice().sort((a, b) => a - b);
+      const ivs: Array<[number, number]> = [];
+      for (const s of seqs) {
+        const last = ivs[ivs.length - 1];
+        if (last !== undefined && last[1] + 1 === s) last[1] = s;
+        else ivs.push([s, s]);
+      }
+      this.uleb(r).uleb(ivs.length);
+      for (const [lo, hi] of ivs) this.uleb(lo).uleb(hi);
+    }
+    return this;
+  }
+
+  done(): Uint8Array {
+    return Uint8Array.from(this.bytes);
+  }
+}
+
+type RawNode = {
+  dot: [number, number];
+  parent: [number, number] | null;
+  right: boolean;
+  ro: [number, number] | null;
+};
+
+function fugueMessage(nodes: RawNode[]): Uint8Array {
+  nodes.sort((a, b) => a.dot[0] - b.dot[0] || a.dot[1] - b.dot[1]);
+  const runs = new Map<number, number[]>();
+  for (const n of nodes) {
+    const list = runs.get(n.dot[0]) ?? [];
+    list.push(n.dot[1]);
+    runs.set(n.dot[0], list);
+  }
+  const w = new Wire(0x05).ctxRuns(runs).uleb(0).uleb(0).uleb(0);
+  w.uleb(nodes.length);
+  for (const n of nodes) {
+    w.dot(n.dot[0], n.dot[1]).optDot(n.parent).u8(n.right ? 1 : 0);
+    w.optDot(n.ro).u8(1).uleb(0x78);
+  }
+  return w.done();
+}
+
+function timed(label: string, f: () => void): void {
+  const t0 = performance.now();
+  f();
+  const ms = performance.now() - t0;
+  assert.ok(ms < BUDGET_MS, `${label} took ${ms.toFixed(0)} ms`);
+}
+
+test("zigzag-sequence chain resolves in linear time", async () => {
+  const rt = await loadRuntime();
+  const f = rt.createFugueText();
+  const n = 40_000;
+  const m = n / 2 + 1;
+  const seq = (k: number) => (k % 2 === 0 ? m + k / 2 : m - (k + 1) / 2);
+  const nodes: RawNode[] = [];
+  for (let k = 0; k < n; k++) {
+    nodes.push({
+      dot: [1, seq(k)],
+      parent: k === 0 ? null : [1, seq(k - 1)],
+      right: true,
+      ro: null,
+    });
+  }
+  const msg = fugueMessage(nodes);
+  timed("zigzag applyDelta", () => f.applyDelta(msg));
+  assert.equal(f.len(), n);
+  // Local edits no longer rebuild the whole document either.
+  timed("200 local inserts", () => {
+    for (let i = 0; i < 200; i++) f.insertChar(2n, n / 2 + i, "y");
+  });
+  f.free();
+});
+
+test("deep chain with a wide right-origin sibling group", async () => {
+  const rt = await loadRuntime();
+  const f = rt.createFugueText();
+  const d = 30_000;
+  const k = 30_000;
+  const nodes: RawNode[] = [];
+  for (let i = 1; i <= d; i++) {
+    nodes.push({ dot: [1, i], parent: i === 1 ? null : [1, i - 1], right: true, ro: null });
+  }
+  nodes.push({ dot: [2, 1], parent: [1, d], right: true, ro: null });
+  for (let j = 1; j <= k; j++) {
+    nodes.push({ dot: [3, j], parent: [2, 1], right: true, ro: [1, 1 + ((j * 7919) % d)] });
+  }
+  const msg = fugueMessage(nodes);
+  assert.ok(msg.byteLength < MAX_INPUT_BYTES);
+  timed("sibling-bomb applyDelta", () => f.applyDelta(msg));
+  assert.equal(f.len(), d + 1 + k);
+  f.free();
+});
+
+test("split-replica dot store decodes in linear time", async () => {
+  const rt = await loadRuntime();
+  const s = rt.createAwOrSet();
+  const n = 90_000;
+  const all = Array.from({ length: n }, (_, i) => i + 1);
+  const w = new Wire(0x02).ctxSingles(all).uleb(2);
+  for (const [elem, lo, hi] of [
+    [0x61, n / 2 + 1, n],
+    [0x62, 1, n / 2],
+  ] as const) {
+    w.uleb(1).u8(elem).uleb(hi - lo + 1);
+    for (let r = lo; r <= hi; r++) w.dot(r, 1);
+  }
+  const msg = w.done();
+  timed("split-replica applyDelta", () => s.applyDelta(msg));
+  assert.deepEqual(s.elements(), ["a", "b"]);
+  timed("digest", () => s.digest());
+  s.free();
+});
+
+test("oversized and heap-exhausting inputs are refused, never trap", async () => {
+  const rt = await loadRuntime();
+  const s = rt.createAwOrSet();
+  // ~10 MB message that used to trap the module for good.
+  const big = new Uint8Array(10_000_000);
+  assert.throws(
+    () => s.applyDelta(big),
+    (err: unknown) =>
+      err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+  );
+  // Dense valid entries near the size cap: decoded size is ~30x the wire size.
+  const fill = (handle: typeof s, base: number) => {
+    const count = 60_000;
+    const w = new Wire(0x02);
+    w.ctxSingles(Array.from({ length: count }, (_, i) => base + i));
+    w.uleb(count);
+    for (let i = 0; i < count; i++) {
+      const key = (base + i).toString(36).padStart(4, "0");
+      w.uleb(key.length);
+      for (const ch of key) w.u8(ch.charCodeAt(0));
+      w.uleb(1).dot(base + i, 1);
+    }
+    const msg = w.done();
+    assert.ok(msg.byteLength <= MAX_INPUT_BYTES, `${msg.byteLength}`);
+    handle.applyDelta(msg);
+  };
+  let refused = 0;
+  const handles = [s];
+  for (let round = 0; round < 8; round++) {
+    const h = round === 0 ? s : rt.createAwOrSet();
+    if (round > 0) handles.push(h);
+    try {
+      fill(h, 1 + round * 200_000);
+    } catch (err) {
+      assert.ok(
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+        `unexpected ${String(err)}`,
+      );
+      refused++;
+    }
+    assert.equal(rt.isDead, false);
+  }
+  assert.ok(refused > 0, "heap budget never engaged");
+  // The instance stays fully usable: free state, then keep working.
+  for (const h of handles) h.free();
+  const after = rt.createFugueText();
+  after.insertText(1n, 0, "still alive");
+  assert.equal(after.toText(), "still alive");
+  after.free();
+});
+
+test("a trapped instance is reported dead instead of failing silently", async () => {
+  const bytes = await readFile(WASM_PATH);
+  const original = WebAssembly.instantiate;
+  let trapNext = false;
+  // Wrap the real exports so the next crdt_call traps like an OOM would.
+  (WebAssembly as { instantiate: unknown }).instantiate = async (
+    src: BufferSource,
+    imports: WebAssembly.Imports,
+  ) => {
+    const result = (await original(src, imports)) as WebAssembly.WebAssemblyInstantiatedSource;
+    const raw = result.instance.exports as Record<string, unknown>;
+    const crdtCall = raw["crdt_call"] as (...a: unknown[]) => number;
+    const exports = {
+      ...raw,
+      crdt_call: (...a: unknown[]) => {
+        if (trapNext) throw new WebAssembly.RuntimeError("unreachable");
+        return crdtCall(...a);
+      },
+    };
+    return { module: result.module, instance: { exports } };
+  };
+  let rt: DeltaCrdtRuntime;
+  try {
+    rt = await DeltaCrdtRuntime.instantiate(bytes);
+  } finally {
+    (WebAssembly as { instantiate: unknown }).instantiate = original;
+  }
+  const f = rt.createFugueText();
+  f.insertText(1n, 0, "ok");
+  trapNext = true;
+  assert.throws(() => f.insertText(1n, 0, "x"), DeltaCrdtInstanceDeadError);
+  trapNext = false;
+  assert.equal(rt.isDead, true);
+  assert.throws(() => f.toText(), DeltaCrdtInstanceDeadError);
+  assert.throws(() => rt.createAwOrSet(), DeltaCrdtInstanceDeadError);
+});
+
+test("insertText is atomic, linear, and matches per-character inserts", async () => {
+  const rt = await loadRuntime();
+  const a = rt.createFugueText();
+  const b = rt.createFugueText();
+  try {
+    const d1 = a.insertText(1n, 0, "hello world");
+    b.applyDelta(d1);
+    assert.equal(b.toText(), "hello world");
+    // Out of bounds: nothing is applied.
+    assert.throws(
+      () => a.insertText(1n, 99, "zz"),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.IndexOutOfBounds,
+    );
+    assert.equal(a.toText(), "hello world");
+    // Lone surrogates are rejected before anything is applied.
+    assert.throws(() => a.insertText(1n, 0, "a\uD800b"), RangeError);
+    assert.equal(a.toText(), "hello world");
+    const d2 = a.insertText(1n, 5, ", 🌍 big");
+    b.applyDelta(d2);
+    assert.equal(a.toText(), "hello, 🌍 big world");
+    assert.deepEqual(a.encode(), b.encode());
+    // A large paste is one call and one delta (kept under the 1 MiB input cap).
+    const paste = "p".repeat(50_000);
+    let delta: Uint8Array = new Uint8Array(0);
+    timed("50k-char paste", () => {
+      delta = a.insertText(1n, 3, paste);
+    });
+    timed("remote join of paste", () => b.applyDelta(delta));
+    assert.equal(b.len(), a.len());
+  } finally {
+    a.free();
+    b.free();
+  }
+});
+
+test("lone-surrogate keys are rejected instead of colliding with U+FFFD", async () => {
+  const rt = await loadRuntime();
+  const s = rt.createAwOrSet();
+  const m = rt.createLwwMap();
+  try {
+    s.insert(1n, "\uFFFD");
+    assert.throws(() => s.insert(1n, "\uD800"), RangeError);
+    assert.throws(() => s.contains("\uDC00"), RangeError);
+    assert.throws(() => m.put(1n, "\uD800", "v", 1n), RangeError);
+    assert.throws(() => m.put(1n, "k", "\uDBFF", 1n), RangeError);
+    assert.deepEqual(s.elements(), ["\uFFFD"]);
+    s.insert(1n, "😀");
+    assert.equal(s.contains("😀"), true);
+  } finally {
+    s.free();
+    m.free();
+  }
+});
+
+test("stability reports are bound to the authenticated sender", async () => {
+  const rt = await loadRuntime();
+  const f = rt.createFugueText();
+  const t = rt.createStabilityTracker([1n, 2n, 3n]);
+  try {
+    f.insertText(1n, 0, "x");
+    const report1 = f.stabilityReport(1n);
+    assert.equal(t.observe(3n, report1), false, "sender 3 cannot speak for 1");
+    assert.equal(t.observe(1n, report1), true);
+  } finally {
+    f.free();
+    t.free();
+  }
+});

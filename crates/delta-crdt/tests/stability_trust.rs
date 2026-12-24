@@ -1,0 +1,113 @@
+//! Regression tests for stability-report trust: a forged report must not
+//! trigger premature tombstone GC, a non-member writer must block GC, and even
+//! a member lying about its own row must not cause permanent divergence.
+
+#![allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+
+use delta_crdt::{
+    DeltaCrdt, Fugue, JoinSemilattice, StabilityReport, StabilityTracker, WireDecode, WireEncode,
+};
+
+fn wire_roundtrip(r: &StabilityReport) -> StabilityReport {
+    StabilityReport::decode_from_slice(&r.encode_to_vec().unwrap()).unwrap()
+}
+
+fn anti_entropy(docs: &mut [Fugue<char>], rounds: usize) {
+    for _ in 0..rounds {
+        for a in 0..docs.len() {
+            for b in 0..docs.len() {
+                if a != b {
+                    let delta = docs[a].delta_since(&docs[b].digest());
+                    let delta =
+                        Fugue::<char>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap();
+                    docs[b].join(&delta);
+                }
+            }
+        }
+    }
+}
+
+/// A (1) inserts `x`; B (2) and C (3) receive it. B deletes `x` while C
+/// concurrently inserts `y` after `x`. Returns `[A, B, C]` and the deltas.
+fn concurrent_delete_and_insert() -> (Vec<Fugue<char>>, Fugue<char>, Fugue<char>) {
+    let mut a = Fugue::<char>::new();
+    let dx = a.insert(1, 0, 'x').unwrap();
+    let mut b = Fugue::<char>::new();
+    let mut c = Fugue::<char>::new();
+    b.join(&dx);
+    c.join(&dx);
+    let del_x = b.delete(0).unwrap();
+    let ins_y = c.insert(3, 1, 'y').unwrap();
+    (vec![a, b, c], del_x, ins_y)
+}
+
+#[test]
+fn forged_reports_for_other_replicas_are_rejected() {
+    let (mut docs, del_x, ins_y) = concurrent_delete_and_insert();
+    let mut tracker = StabilityTracker::new([1, 2, 3]);
+    // An attacker (sender 3) relays reports claiming to be replicas 1, 2, 3,
+    // each a copy of B's state (which has not seen `y`).
+    for replica in [1, 2, 3] {
+        let forged = wire_roundtrip(&docs[1].stability_report(replica));
+        let accepted = tracker.observe_from(3, &forged);
+        assert_eq!(accepted, replica == 3, "only sender 3's own row may change");
+    }
+    let gc = docs[1].compact_tombstones(&tracker);
+    assert!(gc.is_bottom(), "forged reports must not make `x` stable");
+
+    docs[0].join(&del_x);
+    docs[2].join(&del_x);
+    for d in &mut docs {
+        d.join(&ins_y);
+    }
+    anti_entropy(&mut docs, 3);
+    for d in &docs {
+        assert_eq!(d.to_text(), "y");
+        assert_eq!(d, &docs[0]);
+    }
+}
+
+#[test]
+fn writer_outside_membership_blocks_gc() {
+    let mut a = Fugue::<char>::new();
+    let dx = a.insert(1, 0, 'x').unwrap();
+    let mut b = Fugue::<char>::new();
+    b.join(&dx);
+    // Replica 9 is not a member but has written into B's state.
+    let mut outsider = b.clone();
+    let d9 = outsider.insert(9, 1, 'z').unwrap();
+    b.join(&d9);
+    let _ = b.delete(0).unwrap();
+    let mut tracker = StabilityTracker::new([1, 2]);
+    for (sender, doc) in [(1, &b), (2, &b)] {
+        assert!(tracker.observe_from(sender, &doc.stability_report(sender)));
+    }
+    assert!(!tracker.all_reports_absorbed(b.context()));
+    assert!(b.compact_tombstones(&tracker).is_bottom());
+}
+
+#[test]
+fn lying_member_cannot_cause_permanent_divergence() {
+    let (mut docs, del_x, ins_y) = concurrent_delete_and_insert();
+    // A sees the delete, then reports honestly.
+    docs[0].join(&del_x);
+    let mut tracker = StabilityTracker::new([1, 2, 3]);
+    assert!(tracker.observe_from(1, &wire_roundtrip(&docs[0].stability_report(1))));
+    tracker.observe_local(2, docs[1].context(), docs[1].deleted_context());
+    // C lies about its own row: it claims B's view (delete seen, no `y`).
+    assert!(tracker.observe_from(3, &wire_roundtrip(&docs[1].stability_report(3))));
+    let gc = docs[1].compact_tombstones(&tracker);
+    assert!(!gc.is_bottom(), "the lie makes `x` look stable to B");
+
+    // B now receives `y`, whose parent it already pruned.
+    docs[1].join(&ins_y);
+    docs[0].join(&ins_y);
+    docs[0].join(&gc);
+    docs[2].join(&del_x);
+    docs[2].join(&gc);
+    anti_entropy(&mut docs, 3);
+    for d in &docs {
+        assert_eq!(d.to_text(), "y", "replicas must re-converge");
+        assert_eq!(d.encode_to_vec().unwrap(), docs[0].encode_to_vec().unwrap());
+    }
+}

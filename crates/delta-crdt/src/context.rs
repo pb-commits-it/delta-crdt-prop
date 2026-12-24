@@ -61,6 +61,44 @@ impl CausalContext {
         }
     }
 
+    /// Builds a causal context from dots in strictly ascending order in one
+    /// linear pass, returning `None` if the input is unsorted or has duplicates.
+    ///
+    /// Bulk construction never shifts or re-copies the interval vector, so its
+    /// cost is `O(dots)` regardless of how the dots are spread across replicas.
+    pub fn from_sorted_dots(dots: &[Dot]) -> Option<Self> {
+        let mut ranges: Vec<(ReplicaId, u64, u64)> = Vec::new();
+        let mut prev: Option<Dot> = None;
+        for &dot in dots {
+            if prev.is_some_and(|p| p >= dot) {
+                return None;
+            }
+            prev = Some(dot);
+            let (r, s) = (dot.replica(), dot.seq());
+            match ranges.last_mut() {
+                Some(last) if last.0 == r && last.2.checked_add(1) == Some(s) => last.2 = s,
+                _ => ranges.push((r, s, s)),
+            }
+        }
+        Some(Self { ranges })
+    }
+
+    /// Builds a causal context from dots in any order by sorting once.
+    ///
+    /// Returns `None` if `dots` contains a duplicate. Cost is
+    /// `O(dots · log dots)`, independent of interval layout.
+    pub fn from_dots(mut dots: Vec<Dot>) -> Option<Self> {
+        crate::map::compact_sort_by(&mut dots, Dot::cmp);
+        Self::from_sorted_dots(&dots)
+    }
+
+    /// Builds a causal context from dots in any order, ignoring duplicates.
+    pub fn from_dot_set(mut dots: Vec<Dot>) -> Self {
+        crate::map::compact_sort_by(&mut dots, Dot::cmp);
+        dots.dedup();
+        Self::from_sorted_dots(&dots).unwrap_or_default()
+    }
+
     /// Returns `true` if no dots have been observed.
     pub fn is_empty(&self) -> bool {
         self.ranges.is_empty()

@@ -101,7 +101,7 @@ impl<K: Ord, V> LwwMap<K, V> {
         entries: Vec<(K, DotValues<V>)>,
         ctx: CausalContext,
     ) -> Result<Self, WireError> {
-        let mut seen_live = CausalContext::new();
+        let mut all_dots: Vec<Dot> = Vec::new();
         let mut prev_key: Option<&K> = None;
         for (key, vals) in &entries {
             if let Some(pk) = prev_key {
@@ -120,11 +120,16 @@ impl<K: Ord, V> LwwMap<K, V> {
                         return Err(WireError::InvalidData);
                     }
                 }
-                if !ctx.contains(*dot) || !seen_live.insert_dot(*dot) {
+                if !ctx.contains(*dot) {
                     return Err(WireError::InvalidData);
                 }
                 prev_dot = Some(*dot);
+                all_dots.push(*dot);
             }
+        }
+        // One sort + linear scan rejects a dot shared by two keys.
+        if CausalContext::from_dots(all_dots).is_none() {
+            return Err(WireError::InvalidData);
         }
         Ok(Self {
             entries: OrderedMap::from_sorted_unique(entries),
@@ -144,13 +149,12 @@ impl<K: Ord, V> LwwMap<K, V> {
 
     /// Returns the interval-compressed [`CausalContext`] of all currently live dots.
     pub fn live_context(&self) -> CausalContext {
-        let mut live = CausalContext::new();
-        for dot_vals in self.entries.values() {
-            for (dot, _) in dot_vals {
-                live.insert_dot(*dot);
-            }
-        }
-        live
+        let dots: Vec<Dot> = self
+            .entries
+            .values()
+            .flat_map(|vals| vals.iter().map(|(d, _)| *d))
+            .collect();
+        CausalContext::from_dot_set(dots)
     }
 }
 
@@ -196,12 +200,15 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
     ) -> Result<Self, ContextError> {
         let dot = self.ctx.next_dot(replica)?;
         let lv = LwwValue { timestamp, value };
-        let mut delta_ctx = CausalContext::from_dot(dot);
-        if let Some(old_entries) = self.entries.insert(key.clone(), vec![(dot, lv.clone())]) {
-            for (old_dot, _) in old_entries {
-                delta_ctx.insert_dot(old_dot);
-            }
-        }
+        let mut retired: Vec<Dot> = self
+            .entries
+            .insert(key.clone(), vec![(dot, lv.clone())])
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        retired.push(dot);
+        let delta_ctx = CausalContext::from_dot_set(retired);
         let delta_entries = OrderedMap::from_sorted_unique(vec![(key, vec![(dot, lv)])]);
         Ok(Self {
             entries: delta_entries,
@@ -220,10 +227,8 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         let Some(old_entries) = self.entries.remove(key) else {
             return Self::bottom();
         };
-        let mut delta_ctx = CausalContext::new();
-        for (dot, _) in old_entries {
-            delta_ctx.insert_dot(dot);
-        }
+        let retired: Vec<Dot> = old_entries.into_iter().map(|(d, _)| d).collect();
+        let delta_ctx = CausalContext::from_sorted_dots(&retired).unwrap_or_default();
         Self {
             entries: OrderedMap::new(),
             ctx: delta_ctx,
@@ -340,14 +345,18 @@ impl<K: Ord + Clone, V: Ord + Clone> JoinSemilattice for LwwMap<K, V> {
                     }
                     continue;
                 }
-                for (d, lv) in other_vals {
-                    if !self.ctx.contains(*d) {
-                        if let Some(self_vals) = self.entries.get_mut(key) {
-                            insert_sorted_dot_value(self_vals, *d, lv);
-                        } else {
-                            self.entries.insert(key.clone(), vec![(*d, lv.clone())]);
-                        }
-                    }
+                let added: DotValues<V> = other_vals
+                    .iter()
+                    .filter(|(d, _)| !self.ctx.contains(*d))
+                    .cloned()
+                    .collect();
+                if added.is_empty() {
+                    continue;
+                }
+                if let Some(self_vals) = self.entries.get_mut(key) {
+                    merge_sorted_dot_values(self_vals, &added);
+                } else {
+                    self.entries.insert(key.clone(), added);
                 }
             }
 
@@ -421,7 +430,7 @@ impl<K: Ord + WireAtom, V: WireAtom> WireDecode for LwwMap<K, V> {
             .saturating_add(V::MIN_WIRE_BYTES);
         let key_count = r.read_len(min_entry)?;
         let mut raw_entries: Vec<(K, DotValues<V>)> = Vec::with_capacity(key_count);
-        let mut seen_live = CausalContext::new();
+        let mut all_dots: Vec<Dot> = Vec::new();
 
         for _ in 0..key_count {
             let key = K::decode_atom(r)?;
@@ -443,15 +452,20 @@ impl<K: Ord + WireAtom, V: WireAtom> WireDecode for LwwMap<K, V> {
                         return Err(WireError::InvalidData);
                     }
                 }
-                if !ctx.contains(dot) || !seen_live.insert_dot(dot) {
+                if !ctx.contains(dot) {
                     return Err(WireError::InvalidData);
                 }
+                all_dots.push(dot);
                 let timestamp = r.read_u64()?;
                 let value = V::decode_atom(r)?;
                 prev_dot = Some(dot);
                 vals.push((dot, LwwValue { timestamp, value }));
             }
             raw_entries.push((key, vals));
+        }
+        // One sort + linear scan rejects a dot shared by two keys.
+        if CausalContext::from_dots(all_dots).is_none() {
+            return Err(WireError::InvalidData);
         }
 
         Ok(Self {
@@ -518,28 +532,30 @@ fn merge_dots<V: Ord + Clone>(
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn insert_sorted_dot_value<V: Ord + Clone>(
-    target: &mut Vec<(Dot, LwwValue<V>)>,
-    dot: Dot,
-    lv: &LwwValue<V>,
-) {
-    match target.binary_search_by_key(&dot, |&(d, _)| d) {
-        Ok(idx) => {
-            if *lv > target[idx].1 {
-                target[idx].1 = lv.clone();
-            }
-        }
-        Err(idx) => target.insert(idx, (dot, lv.clone())),
-    }
-}
-
+/// Linear-time merge of two strictly ascending `(Dot, value)` lists into
+/// `dst`, keeping the larger value when both sides carry the same dot.
 #[cfg(not(target_arch = "wasm32"))]
 fn merge_sorted_dot_values<V: Ord + Clone>(
     dst: &mut Vec<(Dot, LwwValue<V>)>,
     src: &[(Dot, LwwValue<V>)],
 ) {
-    for (dot, lv) in src {
-        insert_sorted_dot_value(dst, *dot, lv);
+    if let (Some(last), Some(first)) = (dst.last(), src.first()) {
+        if last.0 < first.0 {
+            dst.extend_from_slice(src);
+            return;
+        }
     }
+    let mut out = Vec::with_capacity(dst.len() + src.len());
+    let mut rest = core::mem::take(dst).into_iter().peekable();
+    for item in src {
+        while let Some(head) = rest.next_if(|h| h.0 < item.0) {
+            out.push(head);
+        }
+        match rest.next_if(|h| h.0 == item.0) {
+            Some(head) if head.1 >= item.1 => out.push(head),
+            _ => out.push(item.clone()),
+        }
+    }
+    out.extend(rest);
+    *dst = out;
 }

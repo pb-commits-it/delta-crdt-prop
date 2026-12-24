@@ -44,6 +44,7 @@ pub mod fugue;
 pub mod lwwmap;
 pub mod map;
 pub mod mvreg;
+mod order;
 pub mod stability;
 pub mod wire;
 

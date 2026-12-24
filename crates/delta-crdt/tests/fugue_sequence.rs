@@ -39,8 +39,8 @@ fn sync_reports(peers: &[Fugue<char>], trackers: &mut [StabilityTracker]) {
         .map(|(idx, f)| f.stability_report((idx as u64) + 1))
         .collect();
     for tracker in trackers.iter_mut() {
-        for rep in &reports {
-            tracker.observe(rep);
+        for (sender, rep) in (1u64..).zip(&reports) {
+            tracker.observe_from(sender, rep);
         }
     }
 }
@@ -342,15 +342,15 @@ fn fugue_gc_preserves_sibling_order_h3_counterexample_and_associativity() {
     let mut only_t1_del_2 = rep_all_2.clone();
     only_t1_del_2.deleted = CausalContext::from_dot(Dot::new(1, 2).unwrap());
 
-    t1.observe(&only_t1_del);
-    t1.observe(&only_t1_del_2);
+    t1.observe_from(1, &only_t1_del);
+    t1.observe_from(2, &only_t1_del_2);
 
     let mut only_t2_del = rep_all_1.clone();
     only_t2_del.deleted = CausalContext::from_dot(Dot::new(1, 3).unwrap());
     let mut only_t2_del_2 = rep_all_2.clone();
     only_t2_del_2.deleted = CausalContext::from_dot(Dot::new(1, 3).unwrap());
-    t2.observe(&only_t2_del);
-    t2.observe(&only_t2_del_2);
+    t2.observe_from(1, &only_t2_del);
+    t2.observe_from(2, &only_t2_del_2);
 
     let pre_gc = c1.clone();
     let gc1 = c1.compact_tombstones(&t1); // collapses T1 only

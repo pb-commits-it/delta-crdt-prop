@@ -7,6 +7,10 @@ mkdir -p "${BIN_DIR}"
 
 MODE="${1:-security}"
 
+# Tools are always the pinned, hash-verified copies in "${BIN_DIR}"; a binary
+# of the same name elsewhere on PATH is never trusted. Callers run them by
+# their absolute cache path.
+
 GITLEAKS_URL="https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
 GITLEAKS_TAR_SHA="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
 GITLEAKS_BIN_SHA="88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509"
@@ -44,9 +48,6 @@ bin_hash_matches() {
 }
 
 install_gitleaks() {
-  if command -v gitleaks >/dev/null 2>&1; then
-    return 0
-  fi
   local bin="${BIN_DIR}/gitleaks"
   if bin_hash_matches "${bin}" "${GITLEAKS_BIN_SHA}"; then
     return 0
@@ -64,9 +65,6 @@ install_gitleaks() {
 }
 
 install_cargo_audit() {
-  if command -v cargo-audit >/dev/null 2>&1; then
-    return 0
-  fi
   local bin="${BIN_DIR}/cargo-audit"
   if bin_hash_matches "${bin}" "${CARGO_AUDIT_BIN_SHA}"; then
     return 0
@@ -84,9 +82,6 @@ install_cargo_audit() {
 }
 
 install_wasm_opt() {
-  if command -v wasm-opt >/dev/null 2>&1; then
-    return 0
-  fi
   local bin="${BIN_DIR}/wasm-opt"
   if bin_hash_matches "${bin}" "${WASM_OPT_BIN_SHA}"; then
     return 0

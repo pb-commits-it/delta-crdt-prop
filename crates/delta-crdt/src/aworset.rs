@@ -75,13 +75,8 @@ impl<T: Ord> AwOrSet<T> {
     }
 
     fn live_context(&self) -> CausalContext {
-        let mut live = CausalContext::new();
-        for dots in self.entries.values() {
-            for &dot in dots {
-                live.insert_dot(dot);
-            }
-        }
-        live
+        let dots: Vec<Dot> = self.entries.values().flatten().copied().collect();
+        CausalContext::from_dot_set(dots)
     }
 }
 
@@ -92,12 +87,12 @@ impl<T: Ord + Clone> AwOrSet<T> {
     /// causal context so repeated inserts compact cleanly to a single dot.
     pub fn insert(&mut self, replica: ReplicaId, elem: T) -> Result<Self, ContextError> {
         let dot = self.ctx.next_dot(replica)?;
-        let mut delta_ctx = CausalContext::from_dot(dot);
-        if let Some(old_dots) = self.entries.insert(elem.clone(), vec![dot]) {
-            for old_dot in old_dots {
-                delta_ctx.insert_dot(old_dot);
-            }
-        }
+        let mut retired = self
+            .entries
+            .insert(elem.clone(), vec![dot])
+            .unwrap_or_default();
+        retired.push(dot);
+        let delta_ctx = CausalContext::from_dot_set(retired);
         let mut delta_entries = OrderedMap::with_capacity(1);
         delta_entries.insert(elem, vec![dot]);
         Ok(Self {
@@ -117,10 +112,7 @@ impl<T: Ord + Clone> AwOrSet<T> {
         let Some(old_dots) = self.entries.remove(elem) else {
             return Self::bottom();
         };
-        let mut delta_ctx = CausalContext::new();
-        for dot in old_dots {
-            delta_ctx.insert_dot(dot);
-        }
+        let delta_ctx = CausalContext::from_sorted_dots(&old_dots).unwrap_or_default();
         Self {
             entries: OrderedMap::new(),
             ctx: delta_ctx,
@@ -284,7 +276,7 @@ impl<T: Ord + WireAtom> WireDecode for AwOrSet<T> {
         // Minimum per entry: elem(MIN_WIRE_BYTES) + dot_len(1) + 1 dot(2).
         let entry_count = r.read_len(T::MIN_WIRE_BYTES.saturating_add(3))?;
         let mut raw_entries: Vec<(T, Vec<Dot>)> = Vec::with_capacity(entry_count);
-        let mut seen_live = CausalContext::new();
+        let mut all_dots: Vec<Dot> = Vec::new();
 
         for _ in 0..entry_count {
             let elem = T::decode_atom(r)?;
@@ -306,13 +298,18 @@ impl<T: Ord + WireAtom> WireDecode for AwOrSet<T> {
                         return Err(WireError::InvalidData);
                     }
                 }
-                if !ctx.contains(dot) || !seen_live.insert_dot(dot) {
+                if !ctx.contains(dot) {
                     return Err(WireError::InvalidData);
                 }
                 prev_dot = Some(dot);
                 dots.push(dot);
             }
+            all_dots.extend_from_slice(&dots);
             raw_entries.push((elem, dots));
+        }
+        // One sort + linear scan rejects a dot shared by two elements.
+        if CausalContext::from_dots(all_dots).is_none() {
+            return Err(WireError::InvalidData);
         }
 
         Ok(Self {
@@ -322,10 +319,40 @@ impl<T: Ord + WireAtom> WireDecode for AwOrSet<T> {
     }
 }
 
+/// Linear-time union of two strictly ascending dot lists into `dst`.
 fn merge_sorted_dots(dst: &mut Vec<Dot>, src: &[Dot]) {
-    for &dot in src {
-        if let Err(idx) = dst.binary_search(&dot) {
-            dst.insert(idx, dot);
+    match (dst.last(), src.first()) {
+        (_, None) => return,
+        (Some(&last), Some(&first)) if last < first => {
+            dst.extend_from_slice(src);
+            return;
+        }
+        (None, _) => {
+            dst.extend_from_slice(src);
+            return;
+        }
+        _ => {}
+    }
+    let mut out = Vec::with_capacity(dst.len() + src.len());
+    let (mut i, mut j) = (0, 0);
+    while i < dst.len() && j < src.len() {
+        match dst[i].cmp(&src[j]) {
+            core::cmp::Ordering::Less => {
+                out.push(dst[i]);
+                i += 1;
+            }
+            core::cmp::Ordering::Greater => {
+                out.push(src[j]);
+                j += 1;
+            }
+            core::cmp::Ordering::Equal => {
+                out.push(dst[i]);
+                i += 1;
+                j += 1;
+            }
         }
     }
+    out.extend_from_slice(&dst[i..]);
+    out.extend_from_slice(&src[j..]);
+    *dst = out;
 }

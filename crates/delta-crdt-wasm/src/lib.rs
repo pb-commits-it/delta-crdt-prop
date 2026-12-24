@@ -1,12 +1,20 @@
-//! Compact (`< 35 KB`) zero-dependency WebAssembly C-ABI bindings for `delta-crdt`.
+//! Compact (`< 56 KiB`) zero-dependency WebAssembly C-ABI bindings for `delta-crdt`.
 //!
 //! Safety architecture:
 //! - Owned Rust-side staging buffers (`input_buf` and `result_buf`) eliminate
 //!   JS-driven raw `dealloc(ptr, len)` and `from_raw_parts(js_ptr, js_len)` UB.
 //! - Zero `static mut`: global runtime state uses a re-entrancy-guarded
 //!   `UnsafeCell` on single-threaded `wasm32` and a `std::sync::Mutex` on host.
-//! - Generational typed handles (`(gen: u16, slot: u16)` with `gen in 1..=0x7FFF`)
-//!   detect use-after-free and wrong-kind handles deterministically.
+//! - Generational typed handles (`(gen: 19 bits, slot: 12 bits)`) detect
+//!   use-after-free and wrong-kind handles deterministically: a slot whose
+//!   generation is exhausted is retired forever instead of wrapping around.
+//! - Resource limits: staged inputs are capped at [`MAX_WASM_INPUT_BYTES`] and
+//!   every state-touching call first checks that the heap has room for the
+//!   worst-case decode expansion of its input plus a copy of the live state
+//!   (returning `ERR_RESOURCE_LIMIT` instead of trapping on allocation failure).
+//! - A trap (for example an allocation failure that slipped past the limits)
+//!   leaves the instance poisoned: every later call returns
+//!   `ERR_INSTANCE_POISONED` and the embedder must re-instantiate.
 //! - `AwOrSet`, `MvRegister`, and `LwwMap` share one unified causal `DotMap`
 //!   representation over UTF-8-validated `Vec<u8>` keys/values while producing
 //!   100% bit-for-bit identical `DCRD` v1 wire messages to native Rust types.
@@ -23,8 +31,8 @@ use alloc::vec::Vec;
 
 use delta_crdt::{
     CausalContext, CausalDigest, ContextError, DeltaCrdt, Dot, Fugue, FugueDigest, FugueError,
-    JoinSemilattice, LwwMap, LwwValue, MAX_WIRE_BYTES, StabilityReport, StabilityTracker,
-    WireDecode, WireEncode, WireError, WireReader, WireTag, WireWriter,
+    JoinSemilattice, LwwMap, LwwValue, StabilityReport, StabilityTracker, WireDecode, WireEncode,
+    WireError, WireReader, WireTag, WireWriter,
 };
 
 const MAX_HANDLES: usize = 4096;
@@ -64,6 +72,7 @@ const OP_FUGUE_TO_TEXT: u32 = 42;
 const OP_FUGUE_NODE_COUNT: u32 = 43;
 const OP_FUGUE_STABILITY_REPORT: u32 = 44;
 const OP_FUGUE_COMPACT_TOMBSTONES: u32 = 45;
+const OP_FUGUE_INSERT_TEXT: u32 = 46;
 
 const OP_STABILITY_CREATE: u32 = 50;
 const OP_STABILITY_OBSERVE: u32 = 51;
@@ -71,13 +80,26 @@ const OP_STABILITY_OBSERVE: u32 = 51;
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
 const ERR_HANDLE_LIMIT: i32 = -2;
-const ERR_REENTRANT: i32 = -3;
+/// A previous call trapped mid-flight; the instance must be discarded.
+const ERR_INSTANCE_POISONED: i32 = -3;
 const ERR_INVALID_INPUT: i32 = -4;
 const ERR_WIRE_DECODE: i32 = -5;
 const ERR_WIRE_ENCODE: i32 = -6;
 const ERR_SEQ_OVERFLOW: i32 = -7;
 const ERR_INDEX_OUT_OF_BOUNDS: i32 = -8;
 const ERR_ALLOC_FAILED: i32 = -9;
+/// Input too large, or not enough heap headroom to process it safely.
+const ERR_RESOURCE_LIMIT: i32 = -10;
+
+/// Largest staged input accepted by [`wasm_input_prepare`] (1 MiB).
+pub const MAX_WASM_INPUT_BYTES: usize = 1024 * 1024;
+/// Assumed worst-case in-memory bytes per input byte while decoding and
+/// joining (measured peaks reach ~30x; the extra margin covers minimal-size
+/// dot-store entries).
+const DECODE_EXPANSION: usize = 48;
+/// Generation counter width; `slot` uses the low 12 bits of a handle.
+const MAX_GENERATION: u32 = (1 << 19) - 1;
+const SLOT_BITS: u32 = 12;
 
 type ByteMap = LwwMap<Vec<u8>, Vec<u8>>;
 type ByteEntries = Vec<(Vec<u8>, Vec<(Dot, LwwValue<Vec<u8>>)>)>;
@@ -106,7 +128,8 @@ enum Entry {
 }
 
 struct Slot {
-    generation: u16,
+    /// `1..=MAX_GENERATION`, or `0` once the slot is retired.
+    generation: u32,
     entry: Option<Entry>,
 }
 
@@ -129,7 +152,7 @@ impl Runtime {
 
     fn alloc_handle(&mut self, entry: Entry) -> i32 {
         for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if slot.entry.is_none() {
+            if slot.entry.is_none() && slot.generation != 0 {
                 slot.entry = Some(entry);
                 return pack_handle(slot.generation, idx);
             }
@@ -156,8 +179,9 @@ impl Runtime {
             return ERR_INVALID_HANDLE;
         }
         slot.entry = None;
-        slot.generation = if slot.generation >= 0x7FFF {
-            1
+        // Retire the slot rather than wrap, so a stale handle never revives.
+        slot.generation = if slot.generation >= MAX_GENERATION {
+            0
         } else {
             slot.generation + 1
         };
@@ -219,6 +243,31 @@ fn is_valid_utf8(bytes: &[u8]) -> bool {
         i += width;
     }
     true
+}
+
+/// Decodes UTF-8 already accepted by [`is_valid_utf8`] into scalars
+/// (avoids pulling `core::str` decoding tables into the module).
+fn decode_utf8_chars(bytes: &[u8]) -> Vec<char> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = u32::from(bytes[i]);
+        let (width, init) = match b0 {
+            0x00..=0x7F => (1, b0),
+            0xC0..=0xDF => (2, b0 & 0x1F),
+            0xE0..=0xEF => (3, b0 & 0x0F),
+            _ => (4, b0 & 0x07),
+        };
+        let mut cp = init;
+        for k in 1..width {
+            cp = (cp << 6) | (u32::from(*bytes.get(i + k).unwrap_or(&0)) & 0x3F);
+        }
+        if let Some(ch) = char::from_u32(cp) {
+            out.push(ch);
+        }
+        i += width;
+    }
+    out
 }
 
 fn read_utf8_vec(r: &mut WireReader<'_>) -> Result<Vec<u8>, WireError> {
@@ -320,24 +369,54 @@ fn decode_dot_map(kind: DotMapKind, bytes: &[u8]) -> Result<ByteMap, WireError> 
     ByteMap::from_parts(raw, ctx)
 }
 
-fn pack_handle(generation: u16, idx: usize) -> i32 {
-    let raw = (u32::from(generation) << 16) | (idx as u32 & 0xFFFF);
+fn pack_handle(generation: u32, idx: usize) -> i32 {
+    let raw = (generation << SLOT_BITS) | (idx as u32 & ((1 << SLOT_BITS) - 1));
     i32::from_ne_bytes(raw.to_ne_bytes())
 }
 
-fn unpack_handle(handle: u32) -> Result<(u16, usize), i32> {
-    let generation = (handle >> 16) as u16;
-    if generation == 0 || generation > 0x7FFF {
+fn unpack_handle(handle: u32) -> Result<(u32, usize), i32> {
+    let generation = handle >> SLOT_BITS;
+    if generation == 0 || generation > MAX_GENERATION {
         return Err(ERR_INVALID_HANDLE);
     }
-    Ok((generation, (handle & 0xFFFF) as usize))
+    Ok((generation, (handle & ((1 << SLOT_BITS) - 1)) as usize))
+}
+
+/// Returns `true` when the heap can absorb `input_len` bytes of worst-case
+/// decode expansion plus one more copy of everything currently live.
+fn within_budget(input_len: usize) -> bool {
+    let in_use = heap_in_use();
+    in_use
+        .saturating_mul(2)
+        .saturating_add(input_len.saturating_mul(DECODE_EXPANSION))
+        <= alloc_limit()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn heap_in_use() -> usize {
+    alloc_wasm::heap_in_use()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn alloc_limit() -> usize {
+    alloc_wasm::MAX_HEAP_BYTES
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn heap_in_use() -> usize {
+    0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn alloc_limit() -> usize {
+    usize::MAX
 }
 
 #[cfg(target_arch = "wasm32")]
 mod state_lock {
     use core::cell::{Cell, UnsafeCell};
 
-    use super::{ERR_REENTRANT, Runtime};
+    use super::{ERR_INSTANCE_POISONED, Runtime};
 
     struct SyncCell<T>(UnsafeCell<T>);
     // SAFETY: `wasm32-unknown-unknown` without atomics is single-threaded.
@@ -359,7 +438,7 @@ mod state_lock {
     }
 
     pub fn with_runtime_i32<F: FnOnce(&mut Runtime) -> i32>(f: F) -> i32 {
-        with_runtime(ERR_REENTRANT, |rt| {
+        with_runtime(ERR_INSTANCE_POISONED, |rt| {
             let code = f(rt);
             rt.last_error = if code < 0 { code } else { 0 };
             code
@@ -371,7 +450,7 @@ mod state_lock {
 mod state_lock {
     use std::sync::Mutex;
 
-    use super::{ERR_REENTRANT, Runtime};
+    use super::{ERR_INSTANCE_POISONED, Runtime};
 
     static RUNTIME: Mutex<Runtime> = Mutex::new(Runtime::new());
 
@@ -383,7 +462,7 @@ mod state_lock {
     }
 
     pub fn with_runtime_i32<F: FnOnce(&mut Runtime) -> i32>(f: F) -> i32 {
-        with_runtime(ERR_REENTRANT, |rt| {
+        with_runtime(ERR_INSTANCE_POISONED, |rt| {
             let code = f(rt);
             rt.last_error = if code < 0 { code } else { 0 };
             code
@@ -669,6 +748,15 @@ fn dispatch_fugue(
                 Err(e) => return map_fugue_err(e),
             }
         }
+        OP_FUGUE_INSERT_TEXT => {
+            let Ok(raw) = slice_input_utf8(input_buf, arg1) else {
+                return ERR_INVALID_INPUT;
+            };
+            match fugue.insert_slice(val0, arg0 as usize, &decode_utf8_chars(raw)) {
+                Ok(d) => d,
+                Err(e) => return map_fugue_err(e),
+            }
+        }
         OP_FUGUE_DELETE => match fugue.delete(arg0 as usize) {
             Ok(d) => d,
             Err(e) => return map_fugue_err(e),
@@ -706,8 +794,8 @@ pub extern "C" fn wasm_input_prepare(len: u32) -> u32 {
             rt.last_error = OK;
             return 0;
         }
-        if n > MAX_WIRE_BYTES {
-            rt.last_error = ERR_ALLOC_FAILED;
+        if n > MAX_WASM_INPUT_BYTES {
+            rt.last_error = ERR_RESOURCE_LIMIT;
             return 0;
         }
         rt.input_buf.clear();
@@ -742,7 +830,7 @@ pub extern "C" fn wasm_result_len() -> u32 {
 /// Returns the error code from the most recent FFI call (`0` on success).
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_last_error() -> i32 {
-    state_lock::with_runtime(ERR_REENTRANT, |rt| rt.last_error)
+    state_lock::with_runtime(ERR_INSTANCE_POISONED, |rt| rt.last_error)
 }
 
 /// Unified re-entrancy-guarded C-ABI command dispatcher for all CRDT and
@@ -757,7 +845,33 @@ pub extern "C" fn crdt_call(
     val0: u64,
     val1: u64,
 ) -> i32 {
-    state_lock::with_runtime_i32(|rt| match op {
+    state_lock::with_runtime_i32(|rt| {
+        let exempt = matches!(
+            op,
+            OP_FREE | OP_LEN | OP_TOMBSTONE_COUNT | OP_FUGUE_NODE_COUNT
+        );
+        let code = if exempt || within_budget(rt.input_buf.len()) {
+            dispatch_call(rt, op, handle, arg0, arg1, val0, val1)
+        } else {
+            ERR_RESOURCE_LIMIT
+        };
+        // Inputs are single-use; a stale length must not skew the next budget check.
+        rt.input_buf.clear();
+        code
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch_call(
+    rt: &mut Runtime,
+    op: u32,
+    handle: u32,
+    arg0: u32,
+    arg1: u32,
+    val0: u64,
+    val1: u64,
+) -> i32 {
+    match op {
         OP_CREATE => {
             let entry = match arg0 {
                 KIND_AWORSET => Entry::DotMap(DotMapKind::AwOrSet, ByteMap::new()),
@@ -840,18 +954,55 @@ pub extern "C" fn crdt_call(
                     let Ok(report) = StabilityReport::decode_from_slice(input) else {
                         return ERR_WIRE_DECODE;
                     };
-                    i32::from(tracker.observe(&report))
+                    // `val0` carries the authenticated sender replica.
+                    i32::from(tracker.observe_from(val0, &report))
                 }
                 _ => ERR_INVALID_HANDLE,
             },
             Err(code) => code,
         },
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::cast_sign_loss)]
+    fn stale_handles_never_revive_after_generation_exhaustion() {
+        let first = crdt_call(OP_CREATE, 0, KIND_FUGUE, 0, 0, 0);
+        assert!(first > 0);
+        let first = first as u32;
+        let (_, first_slot) = unpack_handle(first).unwrap();
+        assert_eq!(crdt_call(OP_FREE, first, 0, 0, 0, 0), OK);
+        // Cycle the same slot through every generation (the old 15-bit
+        // counter wrapped after 32,767 cycles and revived `first`).
+        let mut last_on_slot = first;
+        for _ in 0..=MAX_GENERATION {
+            let h = crdt_call(OP_CREATE, 0, KIND_LWWMAP, 0, 0, 0) as u32;
+            assert_ne!(h, first, "stale handle revived");
+            assert_eq!(crdt_call(OP_LEN, first, 0, 0, 0, 0), ERR_INVALID_HANDLE);
+            if unpack_handle(h).unwrap().1 == first_slot {
+                last_on_slot = h;
+            }
+            assert_eq!(crdt_call(OP_FREE, h, 0, 0, 0, 0), OK);
+        }
+        // The exhausted slot is retired; new handles land elsewhere.
+        let h = crdt_call(OP_CREATE, 0, KIND_FUGUE, 0, 0, 0) as u32;
+        assert_ne!(unpack_handle(h).unwrap().1, first_slot);
+        assert_eq!(
+            crdt_call(OP_LEN, last_on_slot, 0, 0, 0, 0),
+            ERR_INVALID_HANDLE
+        );
+        assert_eq!(crdt_call(OP_FREE, h, 0, 0, 0, 0), OK);
+    }
+
+    #[test]
+    fn oversized_input_is_refused_not_trapped() {
+        assert_eq!(wasm_input_prepare((MAX_WASM_INPUT_BYTES + 1) as u32), 0);
+        assert_eq!(wasm_last_error(), ERR_RESOURCE_LIMIT);
+    }
 
     #[test]
     fn utf8_validator_matches_core_str_on_edge_cases() {

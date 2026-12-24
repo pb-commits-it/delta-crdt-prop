@@ -90,12 +90,6 @@ impl<K: Ord, V> OrderedMap<K, V> {
         &self.inner
     }
 
-    /// Returns a mutable reference to the underlying sorted `(K, V)` vector on `wasm32`.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<(K, V)> {
-        &mut self.inner
-    }
-
     #[cfg(target_arch = "wasm32")]
     fn find_index<Q>(&self, key: &Q) -> Result<usize, usize>
     where

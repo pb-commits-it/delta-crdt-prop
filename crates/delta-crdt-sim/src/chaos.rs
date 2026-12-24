@@ -595,7 +595,8 @@ impl PeerCluster {
                 net.total_wire_bytes += wire.len() as u64;
                 let report =
                     StabilityReport::decode_from_slice(wire).expect("decode stability report");
-                tracker.observe(&report);
+                // `src` is the authenticated sender on the simulated link.
+                tracker.observe_from(src as u64 + 1, &report);
             }
         }
 

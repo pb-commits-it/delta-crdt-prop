@@ -17,14 +17,14 @@ const WASM_PATH =
     __dirname,
     "../../../target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm",
   );
-const MAX_RAW_WASM_BYTES = 35 * 1024; // 35,840 bytes (<35 KB raw uncompressed)
+const MAX_RAW_WASM_BYTES = 56 * 1024; // 57,344 bytes (< 56 KiB raw uncompressed)
 
 async function loadRuntime(): Promise<DeltaCrdtRuntime> {
   const bytes = await readFile(WASM_PATH);
   return DeltaCrdtRuntime.instantiate(bytes);
 }
 
-test("raw uncompressed WASM binary fits strictly under 35 KB", async () => {
+test("raw uncompressed WASM binary fits strictly under 56 KiB", async () => {
   const info = await stat(WASM_PATH);
   assert.ok(
     info.size > 0 && info.size < MAX_RAW_WASM_BYTES,
@@ -181,10 +181,10 @@ test("FugueText backward typing zero-interleaving, delete-before-insert, and 2-r
 
     const rep1 = f1.stabilityReport(1n);
     const rep2 = f2.stabilityReport(2n);
-    t1.observe(rep1);
-    t1.observe(rep2);
-    t2.observe(rep1);
-    t2.observe(rep2);
+    t1.observe(1n, rep1);
+    t1.observe(2n, rep2);
+    t2.observe(1n, rep1);
+    t2.observe(2n, rep2);
 
     const gcDelta = f1.compactTombstones(t1);
     f2.applyDelta(gcDelta);

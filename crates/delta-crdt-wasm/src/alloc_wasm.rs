@@ -30,13 +30,22 @@ struct BlockHeader {
 /// and wired as `#[global_allocator]` on `wasm32`).
 pub struct FreelistCore {
     free_head: *mut BlockHeader,
+    /// Requested bytes currently handed out (8-byte-rounded payloads plus
+    /// headers; split remainders are not counted).
+    in_use: usize,
 }
 
 impl FreelistCore {
     pub const fn new() -> Self {
         Self {
             free_head: null_mut(),
+            in_use: 0,
         }
+    }
+
+    /// Returns the bytes currently allocated (payloads plus block headers).
+    pub fn in_use(&self) -> usize {
+        self.in_use
     }
 
     /// Allocates memory matching `layout`, invoking `grow(min_bytes)` if no
@@ -110,6 +119,7 @@ impl FreelistCore {
                         (*cur).next = null_mut();
                     }
                 }
+                self.in_use += HEADER_SIZE + req;
                 // SAFETY: payload immediately follows `BlockHeader`.
                 return unsafe { cur.cast::<u8>().add(HEADER_SIZE) };
             }
@@ -148,6 +158,7 @@ impl FreelistCore {
                 (*blk).next = null_mut();
             }
         }
+        self.in_use += HEADER_SIZE + req;
         // SAFETY: payload starts at `base + HEADER_SIZE`.
         unsafe { base.add(HEADER_SIZE) }
     }
@@ -164,6 +175,8 @@ impl FreelistCore {
         }
         // SAFETY: `ptr` points immediately past `BlockHeader`.
         let blk = unsafe { ptr.sub(HEADER_SIZE).cast::<BlockHeader>() };
+        let req = align_up_8(layout.size()).unwrap_or(0);
+        self.in_use = self.in_use.saturating_sub(HEADER_SIZE + req);
         unsafe {
             self.insert_free_block(blk);
         }
@@ -231,6 +244,9 @@ const fn align_up_8(n: usize) -> Option<usize> {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub use wasm_global::heap_in_use;
+
+#[cfg(target_arch = "wasm32")]
 mod wasm_global {
     use core::alloc::{GlobalAlloc, Layout};
     use core::cell::UnsafeCell;
@@ -245,6 +261,12 @@ mod wasm_global {
 
     #[global_allocator]
     static ALLOCATOR: WasmAlloc = WasmAlloc(UnsafeCell::new(FreelistCore::new()));
+
+    /// Bytes currently allocated on the WASM heap.
+    pub fn heap_in_use() -> usize {
+        // SAFETY: single-threaded WASM; called outside any allocator call.
+        unsafe { (*ALLOCATOR.0.get()).in_use() }
+    }
 
     unsafe impl GlobalAlloc for WasmAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -266,7 +288,7 @@ mod wasm_global {
                     }
                     let base = prev_pages.checked_mul(WASM_PAGE_BYTES)?;
                     let bytes = pages.checked_mul(WASM_PAGE_BYTES)?;
-                    Some((ptr::without_provenance_mut(base), bytes))
+                    Some((ptr::with_exposed_provenance_mut(base), bytes))
                 })
             }
         }
@@ -319,6 +341,12 @@ mod tests {
             ptrs.push((p, layout));
         }
 
+        let expected_in_use: usize = ptrs
+            .iter()
+            .map(|(_, l)| HEADER_SIZE + align_up_8(l.size()).unwrap())
+            .sum();
+        assert_eq!(fl.in_use(), expected_in_use);
+
         // Free in alternating order to exercise both forward and backward coalescing
         for idx in (0..ptrs.len()).step_by(2) {
             let (p, l) = ptrs[idx];
@@ -332,6 +360,8 @@ mod tests {
                 fl.dealloc(p, l);
             }
         }
+
+        assert_eq!(fl.in_use(), 0);
 
         // Everything must have coalesced back into a single free block covering the full region
         let head = fl.free_head;

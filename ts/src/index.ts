@@ -29,6 +29,7 @@ const OP = {
   FugueNodeCount: 43,
   FugueStabilityReport: 44,
   FugueCompactTombstones: 45,
+  FugueInsertText: 46,
   StabilityCreate: 50,
   StabilityObserve: 51,
 } as const;
@@ -36,14 +37,20 @@ const OP = {
 export const WasmErrorCode = {
   InvalidHandle: -1,
   HandleLimit: -2,
-  Reentrant: -3,
+  /** A previous call trapped; the instance is dead and must be re-created. */
+  InstancePoisoned: -3,
   InvalidInput: -4,
   WireDecode: -5,
   WireEncode: -6,
   SequenceOverflow: -7,
   IndexOutOfBounds: -8,
   AllocFailed: -9,
+  /** Input above the 1 MiB cap, or not enough heap headroom to process it. */
+  ResourceLimit: -10,
 } as const;
+
+/** Largest payload (bytes) the WASM runtime accepts in a single call. */
+export const MAX_INPUT_BYTES = 1024 * 1024;
 
 export type WasmErrorCodeValue =
   (typeof WasmErrorCode)[keyof typeof WasmErrorCode];
@@ -56,6 +63,39 @@ export class DeltaCrdtError extends Error {
     this.name = "DeltaCrdtError";
     this.code = code;
   }
+}
+
+/**
+ * Thrown once the WASM instance has trapped (for example on an allocation
+ * failure). A trap is fatal for the instance: its linear memory may hold a
+ * half-applied update, so every later call on this runtime throws this error.
+ * Create a fresh runtime with `DeltaCrdtRuntime.instantiate` and resync state.
+ */
+export class DeltaCrdtInstanceDeadError extends Error {
+  readonly cause: unknown;
+
+  constructor(operation: string, cause: unknown) {
+    super(
+      `delta-crdt WASM instance is dead (trapped during ${operation}); re-instantiate the runtime`,
+    );
+    this.name = "DeltaCrdtInstanceDeadError";
+    this.cause = cause;
+  }
+}
+
+const LONE_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/**
+ * Encodes `value` as UTF-8, rejecting lone UTF-16 surrogates. `TextEncoder`
+ * would silently map them to U+FFFD, making distinct keys such as `"\uD800"`
+ * and `"\uFFFD"` collide.
+ */
+function encodeUtf8Strict(value: string, name: string): Uint8Array {
+  if (typeof value !== "string" || LONE_SURROGATE.test(value)) {
+    throw new RangeError(`${name} must be a well-formed UTF-16 string`);
+  }
+  return TEXT_ENCODER.encode(value);
 }
 
 interface RawWasmExports {
@@ -144,9 +184,39 @@ function decodePairList(bytes: Uint8Array): Array<[string, string]> {
 
 export class DeltaCrdtRuntime {
   readonly #wasm: RawWasmExports;
+  #dead = false;
 
   private constructor(wasm: RawWasmExports) {
     this.#wasm = wasm;
+  }
+
+  /** `true` once the instance has trapped; every later call throws. */
+  get isDead(): boolean {
+    return this.#dead;
+  }
+
+  /** Runs one raw export call, converting traps into a dead instance. */
+  #guard<R>(operation: string, f: () => R): R {
+    if (this.#dead) {
+      throw new DeltaCrdtInstanceDeadError(operation, undefined);
+    }
+    try {
+      return f();
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.#dead = true;
+        throw new DeltaCrdtInstanceDeadError(operation, err);
+      }
+      throw err;
+    }
+  }
+
+  #fail(code: number, operation: string): never {
+    if (code === WasmErrorCode.InstancePoisoned) {
+      this.#dead = true;
+      throw new DeltaCrdtInstanceDeadError(operation, undefined);
+    }
+    throw new DeltaCrdtError(code, operation);
   }
 
   static async instantiate(
@@ -212,38 +282,44 @@ export class DeltaCrdtRuntime {
     y: bigint,
     name: string,
   ): number {
-    const rc = this.#wasm.crdt_call(op, handle, a, b, x, y);
+    const rc = this.#guard(name, () =>
+      this.#wasm.crdt_call(op, handle, a, b, x, y),
+    );
     if (rc < 0) {
-      throw new DeltaCrdtError(rc, name);
+      this.#fail(rc, name);
     }
     return rc;
   }
 
   /** @internal */
   stageInput(bytes: Uint8Array): number {
-    const ptr = this.#wasm.wasm_input_prepare(bytes.byteLength) >>> 0;
-    if (bytes.byteLength > 0) {
-      if (ptr === 0) {
-        throw new DeltaCrdtError(
-          this.#wasm.wasm_last_error(),
-          "wasm_input_prepare",
+    if (bytes.byteLength > MAX_INPUT_BYTES) {
+      throw new DeltaCrdtError(WasmErrorCode.ResourceLimit, "stageInput");
+    }
+    return this.#guard("stageInput", () => {
+      const ptr = this.#wasm.wasm_input_prepare(bytes.byteLength) >>> 0;
+      if (bytes.byteLength > 0) {
+        if (ptr === 0) {
+          this.#fail(this.#wasm.wasm_last_error(), "wasm_input_prepare");
+        }
+        new Uint8Array(this.#wasm.memory.buffer, ptr, bytes.byteLength).set(
+          bytes,
         );
       }
-      new Uint8Array(this.#wasm.memory.buffer, ptr, bytes.byteLength).set(
-        bytes,
-      );
-    }
-    return bytes.byteLength;
+      return bytes.byteLength;
+    });
   }
 
   /** @internal */
   copyResult(): Uint8Array {
-    const len = this.#wasm.wasm_result_len() >>> 0;
-    if (len === 0) {
-      return new Uint8Array(0);
-    }
-    const ptr = this.#wasm.wasm_result_ptr() >>> 0;
-    return new Uint8Array(this.#wasm.memory.buffer, ptr, len).slice();
+    return this.#guard("copyResult", () => {
+      const len = this.#wasm.wasm_result_len() >>> 0;
+      if (len === 0) {
+        return new Uint8Array(0);
+      }
+      const ptr = this.#wasm.wasm_result_ptr() >>> 0;
+      return new Uint8Array(this.#wasm.memory.buffer, ptr, len).slice();
+    });
   }
 }
 
@@ -301,19 +377,19 @@ abstract class BaseCrdtHandle {
 export class AwOrSetHandle extends BaseCrdtHandle {
   insert(replica: bigint, element: string): Uint8Array {
     const rep = assertU64(replica, "replica");
-    const len = this.rt.stageInput(TEXT_ENCODER.encode(element));
+    const len = this.rt.stageInput(encodeUtf8Strict(element, "element"));
     this.rt.call(OP.AwOrSetInsert, this.handle, len, 0, rep, 0n, "insert");
     return this.rt.copyResult();
   }
 
   remove(element: string): Uint8Array {
-    const len = this.rt.stageInput(TEXT_ENCODER.encode(element));
+    const len = this.rt.stageInput(encodeUtf8Strict(element, "element"));
     this.rt.call(OP.AwOrSetRemove, this.handle, len, 0, 0n, 0n, "remove");
     return this.rt.copyResult();
   }
 
   contains(element: string): boolean {
-    const len = this.rt.stageInput(TEXT_ENCODER.encode(element));
+    const len = this.rt.stageInput(encodeUtf8Strict(element, "element"));
     return (
       this.rt.call(
         OP.AwOrSetContains,
@@ -336,7 +412,7 @@ export class AwOrSetHandle extends BaseCrdtHandle {
 export class MvRegisterHandle extends BaseCrdtHandle {
   write(replica: bigint, value: string): Uint8Array {
     const rep = assertU64(replica, "replica");
-    const len = this.rt.stageInput(TEXT_ENCODER.encode(value));
+    const len = this.rt.stageInput(encodeUtf8Strict(value, "value"));
     this.rt.call(OP.MvRegWrite, this.handle, len, 0, rep, 0n, "write");
     return this.rt.copyResult();
   }
@@ -361,8 +437,8 @@ export class LwwMapHandle extends BaseCrdtHandle {
   ): Uint8Array {
     const rep = assertU64(replica, "replica");
     const ts = assertU64(timestamp, "timestamp");
-    const kb = TEXT_ENCODER.encode(key);
-    const vb = TEXT_ENCODER.encode(value);
+    const kb = encodeUtf8Strict(key, "key");
+    const vb = encodeUtf8Strict(value, "value");
     const combined = new Uint8Array(kb.byteLength + vb.byteLength);
     combined.set(kb, 0);
     combined.set(vb, kb.byteLength);
@@ -380,13 +456,13 @@ export class LwwMapHandle extends BaseCrdtHandle {
   }
 
   remove(key: string): Uint8Array {
-    const len = this.rt.stageInput(TEXT_ENCODER.encode(key));
+    const len = this.rt.stageInput(encodeUtf8Strict(key, "key"));
     this.rt.call(OP.LwwMapRemove, this.handle, len, 0, 0n, 0n, "remove");
     return this.rt.copyResult();
   }
 
   get(key: string): string | undefined {
-    const len = this.rt.stageInput(TEXT_ENCODER.encode(key));
+    const len = this.rt.stageInput(encodeUtf8Strict(key, "key"));
     const rc = this.rt.call(OP.LwwMapGet, this.handle, len, 0, 0n, 0n, "get");
     if (rc === 0) {
       return undefined;
@@ -414,7 +490,14 @@ export class StabilityTrackerHandle {
     return this.#handle;
   }
 
-  observe(reportWire: Uint8Array): boolean {
+  /**
+   * Records a stability report received from `sender`. `sender` must be the
+   * replica ID your transport has authenticated for the connection the report
+   * arrived on; a report whose embedded replica ID differs is rejected
+   * (returns `false`), so one peer cannot speak for another.
+   */
+  observe(sender: bigint, reportWire: Uint8Array): boolean {
+    const from = assertU64(sender, "sender");
     const len = this.#rt.stageInput(reportWire);
     return (
       this.#rt.call(
@@ -422,7 +505,7 @@ export class StabilityTrackerHandle {
         this.#handle,
         len,
         0,
-        0n,
+        from,
         0n,
         "observe",
       ) === 1
@@ -458,29 +541,24 @@ export class FugueTextHandle extends BaseCrdtHandle {
     return this.rt.copyResult();
   }
 
+  /**
+   * Inserts `text` at `index` as one atomic operation (all characters or
+   * none) and returns a single combined delta.
+   */
   insertText(replica: bigint, index: number, text: string): Uint8Array {
     const rep = assertU64(replica, "replica");
-    let cur = assertU32(index, "index");
-    const chars = [...text];
-    if (chars.length === 0) {
-      const empty = this.rt.createFugueText();
-      try {
-        return empty.encode();
-      } finally {
-        empty.free();
-      }
-    }
-    const acc = this.rt.createFugueText();
-    try {
-      for (const ch of chars) {
-        const d = this.insertChar(rep, cur, ch);
-        acc.applyDelta(d);
-        cur += 1;
-      }
-      return acc.encode();
-    } finally {
-      acc.free();
-    }
+    const idx = assertU32(index, "index");
+    const len = this.rt.stageInput(encodeUtf8Strict(text, "text"));
+    this.rt.call(
+      OP.FugueInsertText,
+      this.handle,
+      idx,
+      len,
+      rep,
+      0n,
+      "insertText",
+    );
+    return this.rt.copyResult();
   }
 
   deleteAt(index: number): Uint8Array {

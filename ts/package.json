@@ -15,7 +15,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "tsc && node --test dist/tests/wasm.test.js"
+    "test": "tsc && node --test dist/tests/wasm.test.js dist/tests/hardening.test.js"
   },
   "dependencies": {},
   "devDependencies": {

@@ -64,11 +64,8 @@ impl<T> MvRegister<T> {
     }
 
     fn live_context(&self) -> CausalContext {
-        let mut live = CausalContext::new();
-        for (dot, _) in &self.entries {
-            live.insert_dot(*dot);
-        }
-        live
+        let dots: Vec<Dot> = self.entries.iter().map(|(d, _)| *d).collect();
+        CausalContext::from_sorted_dots(&dots).unwrap_or_default()
     }
 }
 
@@ -77,10 +74,9 @@ impl<T: Ord + Clone> MvRegister<T> {
     /// observed concurrent values, and returns the minimal delta.
     pub fn write(&mut self, replica: ReplicaId, value: T) -> Result<Self, ContextError> {
         let dot = self.ctx.next_dot(replica)?;
-        let mut delta_ctx = CausalContext::from_dot(dot);
-        for (old_dot, _) in self.entries.drain(..) {
-            delta_ctx.insert_dot(old_dot);
-        }
+        let mut retired: Vec<Dot> = self.entries.drain(..).map(|(d, _)| d).collect();
+        retired.push(dot);
+        let delta_ctx = CausalContext::from_dot_set(retired);
         self.entries.push((dot, value.clone()));
         Ok(Self {
             entries: vec![(dot, value)],

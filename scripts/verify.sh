@@ -18,7 +18,7 @@ fi
 
 MSRV_TOOLCHAIN="${DELTA_CRDT_MSRV:-1.85.0}"
 STABLE_TOOLCHAIN="${DELTA_CRDT_STABLE:-stable}"
-MAX_WASM_BYTES=35840
+MAX_WASM_BYTES=57344
 
 CACHE_ROOT="${DELTA_CRDT_TOOL_CACHE:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/delta-crdt-prop}"
 export PATH="${CACHE_ROOT}/bin:${PATH}"
@@ -46,13 +46,13 @@ build_and_check_wasm() {
   cargo "+${tc}" clippy --locked -p delta-crdt-wasm --target wasm32-unknown-unknown -- -D warnings
   cargo "+${tc}" build --locked --profile wasm-release --target wasm32-unknown-unknown -p delta-crdt-wasm
   local raw_in="${ROOT}/target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.wasm"
-  wasm-opt "${WASM_OPT_FLAGS[@]}" "${raw_in}" -o "${out_file}"
+  "${CACHE_ROOT}/bin/wasm-opt" "${WASM_OPT_FLAGS[@]}" "${raw_in}" -o "${out_file}"
   local raw_sz gzip_sz
   raw_sz="$(wc -c < "${out_file}")"
   gzip_sz="$(gzip -9 -c "${out_file}" | wc -c)"
   echo "    [${tc}] optimized raw .wasm: ${raw_sz} B (gzip: ${gzip_sz} B, limit: < ${MAX_WASM_BYTES} B)"
   if [ "${raw_sz}" -ge "${MAX_WASM_BYTES}" ]; then
-    echo "FAIL: WASM binary (${raw_sz} B) exceeds < 35 KB (${MAX_WASM_BYTES} B) gate on ${tc}" >&2
+    echo "FAIL: WASM binary (${raw_sz} B) exceeds < 56 KiB (${MAX_WASM_BYTES} B) gate on ${tc}" >&2
     exit 1
   fi
 }
@@ -75,7 +75,7 @@ cargo "+${STABLE_TOOLCHAIN}" build --locked --workspace --release
 
 if [ -d "${ROOT}/crates/delta-crdt-wasm" ]; then
   "${ROOT}/scripts/install_toolchain.sh" wasm
-  echo "==> [verify] WASM < 35 KB build & optimization gate (${MSRV_TOOLCHAIN} + ${STABLE_TOOLCHAIN})"
+  echo "==> [verify] WASM < 56 KiB build & optimization gate (${MSRV_TOOLCHAIN} + ${STABLE_TOOLCHAIN})"
   MSRV_WASM="${ROOT}/target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.msrv.opt.wasm"
   STABLE_WASM="${ROOT}/target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm"
   build_and_check_wasm "${MSRV_TOOLCHAIN}" "${MSRV_WASM}"
@@ -85,7 +85,7 @@ if [ -d "${ROOT}/crates/delta-crdt-wasm" ]; then
     echo "==> [verify] TypeScript SDK clean install, typecheck & Node WASM test suite"
     (
       cd "${ROOT}/ts"
-      npm ci --include=dev --no-audit --no-fund
+      npm ci --include=dev --no-audit --no-fund --ignore-scripts
       npm run typecheck
       DELTA_CRDT_WASM_PATH="${STABLE_WASM}" npm test
       DELTA_CRDT_WASM_PATH="${MSRV_WASM}" npm test

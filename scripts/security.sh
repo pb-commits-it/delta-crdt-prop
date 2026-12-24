@@ -21,18 +21,18 @@ export PATH="${CACHE_ROOT}/bin:${PATH}"
 "${ROOT}/scripts/install_toolchain.sh" security
 
 echo "==> [security] gitleaks git history scan"
-gitleaks git --redact --exit-code 1 --no-banner "${ROOT}"
+"${CACHE_ROOT}/bin/gitleaks" git --redact --exit-code 1 --no-banner "${ROOT}"
 
 echo "==> [security] gitleaks tracked working-tree scan"
 TMP_STAGE="$(mktemp -d)"
 trap 'rm -rf "${TMP_STAGE}"' EXIT
 git -C "${ROOT}" archive --format=tar HEAD | tar -xf - -C "${TMP_STAGE}"
-gitleaks dir --redact --exit-code 1 --no-banner "${TMP_STAGE}"
+"${CACHE_ROOT}/bin/gitleaks" dir --redact --exit-code 1 --no-banner "${TMP_STAGE}"
 rm -rf "${TMP_STAGE}"
 trap - EXIT
 
 echo "==> [security] cargo audit"
-cargo-audit audit
+"${CACHE_ROOT}/bin/cargo-audit" audit
 
 if [ -f "${ROOT}/ts/package.json" ] && [ -f "${ROOT}/ts/package-lock.json" ]; then
   echo "==> [security] npm audit (--omit=dev --audit-level=high)"

@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use delta_crdt::{AwOrSet, Fugue, LwwMap, MvRegister, WireEncode};
 use delta_crdt_sim::{
-    ChaosConfig, CrdtChaosSummary, FuzzConfig, run_benchmarks, run_chaos_proof, run_lattice_fuzz,
+    ChaosConfig, CrdtChaosSummary, FuzzConfig, run_adversarial_report, run_benchmarks,
+    run_chaos_proof, run_lattice_fuzz,
 };
 
 fn usage() {
@@ -19,6 +20,7 @@ fn usage() {
          chaos-proof   [--peers N] [--ops N] [--seed N] [--drop-pct N] [--dup-pct N] [--max-delay N]\n  \
          lattice-fuzz  [--trials N] [--wire-cases N] [--seed N]\n  \
          bench-report  [--samples N]\n  \
+         adversarial-report\n  \
          wire-vectors"
     );
 }
@@ -206,6 +208,21 @@ fn cmd_bench_report(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_adversarial_report() -> ExitCode {
+    println!("=== delta-crdt-sim adversarial-report (CPU-only; one run each) ===");
+    println!(
+        "{:<50} {:>12} {:>12}",
+        "Scenario", "payload (B)", "time (ms)"
+    );
+    for row in run_adversarial_report() {
+        println!(
+            "{:<50} {:>12} {:>12.3}",
+            row.name, row.payload_bytes, row.millis
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -244,6 +261,7 @@ fn main() -> ExitCode {
         "chaos-proof" => cmd_chaos_proof(rest),
         "lattice-fuzz" => cmd_lattice_fuzz(rest),
         "bench-report" => cmd_bench_report(rest),
+        "adversarial-report" => Ok(cmd_adversarial_report()),
         "wire-vectors" => Ok(cmd_wire_vectors()),
         "-h" | "--help" => {
             usage();
