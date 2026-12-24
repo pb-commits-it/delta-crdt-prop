@@ -6,7 +6,7 @@
 //! decentralized tombstone compaction, and a bounded canonical binary wire codec.
 //!
 //! ```
-//! use delta_crdt::{AwOrSet, DeltaCrdt, JoinSemilattice};
+//! use delta_crdt::{AwOrSet, DeltaCrdt, Fugue, JoinSemilattice};
 //!
 //! let mut a = AwOrSet::<String>::new();
 //! let mut b = AwOrSet::<String>::new();
@@ -17,6 +17,18 @@
 //! b.join(&delta);
 //! assert_eq!(a, b);
 //! assert!(b.is_empty());
+//!
+//! // Concurrent backward typing in Fugue converges without interleaving:
+//! let mut f1 = Fugue::<char>::new();
+//! let mut f2 = Fugue::<char>::new();
+//! for ch in "hi".chars().rev() {
+//!     let _ = f1.insert(1, 0, ch).unwrap();
+//! }
+//! for ch in "yo".chars().rev() {
+//!     let _ = f2.insert(2, 0, ch).unwrap();
+//! }
+//! let merged = f1.merged(&f2);
+//! assert!(merged.to_text() == "hiyo" || merged.to_text() == "yohi");
 //! ```
 
 #![no_std]
@@ -28,18 +40,22 @@ pub mod aworset;
 pub mod buffer;
 pub mod context;
 pub mod dot;
+pub mod fugue;
 pub mod lwwmap;
 pub mod map;
 pub mod mvreg;
+pub mod stability;
 pub mod wire;
 
 pub use aworset::AwOrSet;
 pub use buffer::{DEFAULT_MAX_BUFFER_ENTRIES, DeltaBuffer};
 pub use context::{CausalContext, ContextError};
 pub use dot::{Dot, ReplicaId};
+pub use fugue::{Fugue, FugueDigest, FugueError, FugueNode, Side};
 pub use lwwmap::{LwwMap, LwwValue};
 pub use map::OrderedMap;
 pub use mvreg::MvRegister;
+pub use stability::{StabilityReport, StabilityTracker};
 pub use wire::{
     MAX_COLLECTION_LEN, MAX_STRING_BYTES, MAX_WIRE_BYTES, WIRE_MAGIC, WIRE_VERSION, WireAtom,
     WireDecode, WireEncode, WireError, WireReader, WireTag, WireWriter,
