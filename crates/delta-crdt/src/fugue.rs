@@ -922,32 +922,32 @@ impl<T: Ord + Clone> Fugue<T> {
         );
         let mut raw_nodes = Vec::new();
         let mut sent = Vec::new();
-        // Memoized walk past the peer's pruned ancestors (only when needed).
-        let resolver = if peer.orphans.is_empty() {
-            None
-        } else {
-            Some(PrunedResolver::new(
-                &self.nodes,
-                &OrderedMap::new(),
-                &peer.pruned,
-            ))
-        };
+        // Memoized walk past the peer's pruned ancestors, built on first use.
+        let mut resolver: Option<PrunedResolver> = None;
         for (&dot, node) in &self.nodes {
-            // Unseen nodes, plus nodes the peer reports stranded, sent as a
-            // copy re-attached past the peer's pruned ancestors (skipped when
-            // no such copy can be built here, so sync always progresses).
-            let copy = if !peer.ctx.contains(dot) {
-                node.clone()
-            } else if peer.orphans.contains(dot) && !self.is_stranded(node) {
-                match resolver
-                    .as_ref()
-                    .and_then(|r| Self::attachable_copy(node, &peer.pruned, r))
-                {
+            // Unseen nodes and nodes the peer reports stranded. Whenever the
+            // node's parent or `right_origin` is pruned at the peer, send a
+            // copy re-attached past those ancestors (a stranded node without
+            // such a copy is skipped, so sync always progresses).
+            let unseen = !peer.ctx.contains(dot);
+            let repair = peer.orphans.contains(dot) && !self.is_stranded(node);
+            if !unseen && !repair {
+                continue;
+            }
+            let needs_reattach = node.parent.is_some_and(|p| peer.pruned.contains(p))
+                || (node.side == Side::Right
+                    && node.right_origin.is_some_and(|r| peer.pruned.contains(r)));
+            let copy = if needs_reattach {
+                let r = resolver.get_or_insert_with(|| {
+                    PrunedResolver::new(&self.nodes, &OrderedMap::new(), &peer.pruned)
+                });
+                match Self::attachable_copy(node, &peer.pruned, r) {
                     Some(copy) => copy,
+                    None if unseen => node.clone(),
                     None => continue,
                 }
             } else {
-                continue;
+                node.clone()
             };
             let w = weight(&copy);
             if used > 0 && used.saturating_add(w) > budget {

@@ -258,3 +258,29 @@ fn stranded_child_behind_a_long_pruned_chain_is_repaired() {
     assert_eq!(b.to_text(), "y");
     assert!(b.orphan_context().is_empty());
 }
+
+/// A child the peer has never seen, whose parent the peer already pruned,
+/// arrives re-attached, so one completed sync shows it.
+#[test]
+fn unseen_child_of_a_peer_pruned_parent_arrives_attached() {
+    let (mut docs, del_x, ins_y) = concurrent_delete_and_insert();
+    docs[0].join(&del_x);
+    let mut tracker = StabilityTracker::new([1, 2, 3]);
+    assert!(tracker.observe_from(1, &wire_roundtrip(&docs[0].stability_report(1))));
+    tracker.observe_local(2, docs[1].context(), docs[1].deleted_context());
+    assert!(tracker.observe_from(3, &wire_roundtrip(&docs[1].stability_report(3))));
+    assert!(!docs[1].compact_tombstones(&tracker).is_bottom());
+    // Only A learns of `y`; B gets it solely through A's (chunked) sync.
+    docs[0].join(&ins_y);
+    let (delta, complete) = docs[0].delta_since_bounded(&docs[1].digest(), usize::MAX, |_| 1);
+    assert!(complete);
+    docs[1].join(&Fugue::<char>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap());
+    assert_eq!(docs[1].to_text(), "y");
+    assert!(docs[1].orphan_context().is_empty());
+    docs[2].join(&del_x);
+    anti_entropy(&mut docs, 3);
+    for d in &docs {
+        assert_eq!(d.to_text(), "y");
+        assert_eq!(d.encode_to_vec().unwrap(), docs[0].encode_to_vec().unwrap());
+    }
+}
