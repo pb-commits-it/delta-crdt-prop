@@ -7,6 +7,13 @@ name = "delta-crdt"
 version = "0.1.0"
 
 [[package]]
+name = "delta-crdt-sim"
+version = "0.1.0"
+dependencies = [
+ "delta-crdt",
+]
+
+[[package]]
 name = "delta-crdt-wasm"
 version = "0.1.0"
 dependencies = [

@@ -123,7 +123,10 @@ impl WireDecode for FugueDigest {
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         let (ctx, deleted) = CausalContext::decode_pair(r)?;
         let (pruned, cleared_ro) = CausalContext::decode_pair(r)?;
-        if !pruned.is_subset_of(&ctx) || !pruned.is_subset_of(&deleted) {
+        if !pruned.is_subset_of(&ctx)
+            || !pruned.is_subset_of(&deleted)
+            || !cleared_ro.intersect(&pruned).is_empty()
+        {
             return Err(WireError::InvalidData);
         }
         Ok(Self {
@@ -1003,8 +1006,12 @@ impl<T: Ord + Clone> Fugue<T> {
                 break;
             }
         }
-        self.pruned.join(&gc_pruned);
-        self.cleared_ro.join(&gc_cleared_ro);
+        self.pruned = self.pruned.union(&gc_pruned);
+        let gc_cleared_ro = gc_cleared_ro.difference(&gc_pruned);
+        self.cleared_ro = self
+            .cleared_ro
+            .union(&gc_cleared_ro)
+            .difference(&self.pruned);
         self.build_gc_delta(gc_pruned, gc_cleared_ro, &reparented)
     }
 
@@ -1051,6 +1058,8 @@ impl<T: Ord + Clone> Fugue<T> {
             }
         }
 
+        self.cleared_ro = self.cleared_ro.difference(&self.pruned);
+        let gc_cleared_ro = gc_cleared_ro.difference(&gc_pruned);
         self.build_gc_delta(gc_pruned, gc_cleared_ro, &reparented)
     }
 
@@ -1349,7 +1358,10 @@ impl<T: Ord + Clone> Fugue<T> {
     fn join_with_pruned(&mut self, other: &Self) {
         let all_pruned = self.pruned.union(&other.pruned);
         let all_deleted = self.deleted.union(&other.deleted).union(&all_pruned);
-        let mut all_cleared_ro = self.cleared_ro.union(&other.cleared_ro);
+        let mut all_cleared_ro = self
+            .cleared_ro
+            .union(&other.cleared_ro)
+            .difference(&all_pruned);
         let all_ctx = self.ctx.union(&other.ctx).union(&all_pruned);
 
         #[cfg(target_arch = "wasm32")]

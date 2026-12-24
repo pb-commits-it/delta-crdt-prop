@@ -1,0 +1,14 @@
+[package]
+name = "delta-crdt-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic multi-peer network-chaos simulator, property fuzzer, and benchmark suite for delta-crdt."
+
+[dependencies]
+delta-crdt = { path = "../delta-crdt" }
+
+[lints]
+workspace = true

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/delta-crdt",
     "crates/delta-crdt-wasm",
+    "crates/delta-crdt-sim",
 ]
 
 [workspace.package]

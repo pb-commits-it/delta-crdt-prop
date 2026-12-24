@@ -569,23 +569,37 @@ fn dispatch_dotmap(
 }
 
 fn write_dotmap_list(op: u32, kind: DotMapKind, map: &ByteMap, result_buf: &mut Vec<u8>) -> i32 {
-    let res: Result<(), i32> = match (op, kind) {
-        (OP_AWORSET_ELEMENTS, DotMapKind::AwOrSet) => (|| {
+    if let Err(code) = write_dotmap_list_inner(op, kind, map, result_buf) {
+        result_buf.clear();
+        code
+    } else {
+        OK
+    }
+}
+
+fn write_dotmap_list_inner(
+    op: u32,
+    kind: DotMapKind,
+    map: &ByteMap,
+    result_buf: &mut Vec<u8>,
+) -> Result<(), i32> {
+    match (op, kind) {
+        (OP_AWORSET_ELEMENTS, DotMapKind::AwOrSet) => {
             begin_list(result_buf, map.len())?;
             for (k, _) in map.raw_entries() {
                 push_len_bytes(result_buf, k)?;
             }
             Ok(())
-        })(),
-        (OP_MVREG_VALUES, DotMapKind::MvReg) => (|| {
+        }
+        (OP_MVREG_VALUES, DotMapKind::MvReg) => {
             let entries = map.concurrent_values(&[][..]);
             begin_list(result_buf, entries.len())?;
             for (_, lv) in entries {
                 push_len_bytes(result_buf, &lv.value)?;
             }
             Ok(())
-        })(),
-        (OP_LWWMAP_ENTRIES, DotMapKind::LwwMap) => (|| {
+        }
+        (OP_LWWMAP_ENTRIES, DotMapKind::LwwMap) => {
             begin_list(result_buf, map.len())?;
             for (k, _) in map.raw_entries() {
                 if let Some(v) = map.get(k.as_slice()) {
@@ -594,15 +608,8 @@ fn write_dotmap_list(op: u32, kind: DotMapKind, map: &ByteMap, result_buf: &mut 
                 }
             }
             Ok(())
-        })(),
-        _ => return ERR_INVALID_HANDLE,
-    };
-    match res {
-        Ok(()) => OK,
-        Err(code) => {
-            result_buf.clear();
-            code
         }
+        _ => Err(ERR_INVALID_HANDLE),
     }
 }
 

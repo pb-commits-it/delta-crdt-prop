@@ -381,6 +381,7 @@ fn fugue_gc_preserves_sibling_order_h3_counterexample_and_associativity() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn fugue_50k_sliding_window_bounds_tombstones_and_drains_to_zero() {
     let mut rng = Rng::new(0xF006_0050);
     let mut peers = [
@@ -493,5 +494,6 @@ fn fugue_50k_sliding_window_bounds_tombstones_and_drains_to_zero() {
         assert_eq!(peers[idx].len(), 0);
         assert_eq!(peers[idx].tombstone_count(), 0);
         assert_eq!(peers[idx].node_count(), 0);
+        assert!(peers[idx].cleared_ro_context().is_empty());
     }
 }

@@ -14,6 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use core::num::NonZeroU64;
 
 use crate::JoinSemilattice;
@@ -99,6 +100,7 @@ impl CausalContext {
         &self.ranges
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn replica_bounds(&self, replica: ReplicaId) -> (usize, usize) {
         let start = self.ranges.partition_point(|&(r, _, _)| r < replica);
         let mut end = start;
@@ -131,11 +133,24 @@ impl CausalContext {
 
     /// Returns the highest observed sequence number for `replica`, or `0` if none.
     pub fn max_seq(&self, replica: ReplicaId) -> u64 {
-        let (start, end) = self.replica_bounds(replica);
-        if start == end {
-            0
-        } else {
-            self.ranges[end - 1].2
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut max_val = 0u64;
+            for &(r, _, hi) in &self.ranges {
+                if r == replica && hi > max_val {
+                    max_val = hi;
+                }
+            }
+            max_val
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (start, end) = self.replica_bounds(replica);
+            if start == end {
+                0
+            } else {
+                self.ranges[end - 1].2
+            }
         }
     }
 
@@ -219,19 +234,32 @@ impl CausalContext {
     /// never saturating or wrapping.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn next_dot(&mut self, replica: ReplicaId) -> Result<Dot, ContextError> {
-        let (start, end) = self.replica_bounds(replica);
-        if start == end {
-            self.ranges.insert(start, (replica, 1, 1));
-            return Ok(Dot::from_non_zero(replica, NonZeroU64::MIN));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let next = self
+                .max_seq(replica)
+                .checked_add(1)
+                .ok_or(ContextError::SequenceOverflow(replica))?;
+            let dot = Dot::new(replica, next).ok_or(ContextError::SequenceOverflow(replica))?;
+            self.insert_dot(dot);
+            Ok(dot)
         }
-        let last = &mut self.ranges[end - 1];
-        let next = last
-            .2
-            .checked_add(1)
-            .ok_or(ContextError::SequenceOverflow(replica))?;
-        last.2 = next;
-        let nz = NonZeroU64::new(next).ok_or(ContextError::SequenceOverflow(replica))?;
-        Ok(Dot::from_non_zero(replica, nz))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (start, end) = self.replica_bounds(replica);
+            if start == end {
+                self.ranges.insert(start, (replica, 1, 1));
+                return Ok(Dot::from_non_zero(replica, NonZeroU64::MIN));
+            }
+            let last = &mut self.ranges[end - 1];
+            let next = last
+                .2
+                .checked_add(1)
+                .ok_or(ContextError::SequenceOverflow(replica))?;
+            last.2 = next;
+            let nz = NonZeroU64::new(next).ok_or(ContextError::SequenceOverflow(replica))?;
+            Ok(Dot::from_non_zero(replica, nz))
+        }
     }
 
     /// Computes the set union `self ∪ other` without mutating either input.
