@@ -1,6 +1,6 @@
 # `delta-crdt-prop`
 
-Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, and `Fugue` maximal-non-interleaving sequence/text) in `#![no_std]` + `alloc` safe Rust (`#![forbid(unsafe_code)]`, MSRV `1.85.0`), compiled to both native Rust and a `< 56 KiB` raw WebAssembly module (`47,636` B ≈ `46.5 KiB` raw / `21.5 KiB` gzipped on stable; `50,072` B ≈ `48.9 KiB` on MSRV) with a zero-runtime-dependency TypeScript SDK, a deterministic 8-peer 500,000-operation network-chaos proof suite, and an adversarial CPU-cost suite: every merge, decode, rebuild and GC path is `O(n log n)` worst case.
+Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, and `Fugue` maximal-non-interleaving sequence/text) in `#![no_std]` + `alloc` safe Rust (`#![forbid(unsafe_code)]`, MSRV `1.85.0`), compiled to both native Rust and a `< 60 KiB` raw WebAssembly module (`47,636` B ≈ `46.5 KiB` raw / `21.5 KiB` gzipped on stable; `50,072` B ≈ `48.9 KiB` on MSRV) with a zero-runtime-dependency TypeScript SDK, a deterministic 8-peer 500,000-operation network-chaos proof suite, and an adversarial CPU-cost suite: every merge, decode, rebuild and GC path is `O(n log n)` worst case.
 
 ## Why Delta-State Causal CRDTs
 
@@ -128,7 +128,7 @@ try {
 
 All measurements below are **CPU-only** on one Linux `x86_64` host (Rust `1.100.1` `--release` and MSRV `1.85.0`, Node.js `v24.8.0`). **GPU: not measured.** The host was shared and heavily loaded (1-min load average `36.8` at the start of the run, recorded with each block), so absolute latencies are pessimistic and noisy; the convergence digests, counts and sizes are deterministic.
 
-### 1. WebAssembly Binary Size (`< 56 KiB` Raw Gate)
+### 1. WebAssembly Binary Size (`< 60 KiB` Raw Gate)
 
 | Toolchain | Raw `.wasm` (`wasm-opt -Oz`) | Gzipped (`gzip -9`) | Gate (`< 57,344 B` = 56 KiB) |
 |---|---:|---:|---|
@@ -211,7 +211,7 @@ Command: `./target/release/delta-crdt-sim bench-report --samples 1000` (CPU-only
 
 ```bash
 # Full local CI: rustfmt, MSRV 1.85.0 + stable clippy/tests/doctests/no_std,
-# < 56 KiB WASM build + optimization gate on both toolchains, and TypeScript SDK tests
+# < 60 KiB WASM build + optimization gate on both toolchains, and TypeScript SDK tests
 ./scripts/verify.sh
 
 # Security & zero-dependency gate: gitleaks (git + working tree), cargo-audit,

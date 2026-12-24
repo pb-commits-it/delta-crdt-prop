@@ -220,3 +220,41 @@ fn stranded_child_is_repaired_by_a_peer_that_still_has_the_parent() {
         assert_eq!(d.encode_to_vec().unwrap(), docs[0].encode_to_vec().unwrap());
     }
 }
+
+/// Repair must also work when the peer pruned a long chain of ancestors.
+#[test]
+fn stranded_child_behind_a_long_pruned_chain_is_repaired() {
+    let mut a = Fugue::<char>::new();
+    let chain = a.insert_slice(1, 0, &['x'; 200]).unwrap();
+    let mut b = Fugue::<char>::new();
+    let mut c = Fugue::<char>::new();
+    b.join(&chain);
+    c.join(&chain);
+    let mut dels = Fugue::<char>::new();
+    for _ in 0..200 {
+        dels.join(&b.delete(0).unwrap());
+    }
+    let ins_y = c.insert(3, 200, 'y').unwrap();
+    a.join(&dels);
+    let mut tracker = StabilityTracker::new([1, 2, 3]);
+    assert!(tracker.observe_from(1, &wire_roundtrip(&a.stability_report(1))));
+    tracker.observe_local(2, b.context(), b.deleted_context());
+    assert!(tracker.observe_from(3, &wire_roundtrip(&b.stability_report(3))));
+    let _ = b.compact_tombstones(&tracker);
+    assert_eq!(b.node_count(), 0, "B pruned the whole chain");
+    b.join(&ins_y);
+    a.join(&ins_y);
+    assert!(!b.orphan_context().is_empty());
+    let mut rounds = 0;
+    loop {
+        let (delta, complete) = a.delta_since_bounded(&b.digest(), 64, |_| 1);
+        b.join(&Fugue::<char>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap());
+        rounds += 1;
+        if complete {
+            break;
+        }
+        assert!(rounds < 50);
+    }
+    assert_eq!(b.to_text(), "y");
+    assert!(b.orphan_context().is_empty());
+}

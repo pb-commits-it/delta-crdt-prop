@@ -298,7 +298,10 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         let full_ctx = crate::compute_causal_delta_ctx(&self.ctx, &my_live, peer);
         let removals = full_ctx.difference(&my_live);
         let allowance = budget.saturating_sub(used) / CausalContext::MAX_INTERVAL_WIRE_BYTES;
-        let (removals, all_removals) = removals.take_intervals(allowance.max(1));
+        // Force at least one removal interval only when no value was taken,
+        // so a near-cap value always travels alone.
+        let floor = usize::from(included.is_empty());
+        let (removals, all_removals) = removals.take_intervals(allowance.max(floor));
         complete &= all_removals;
         let delta_ctx = CausalContext::from_dot_set(included).union(&removals);
         let delta = Self {

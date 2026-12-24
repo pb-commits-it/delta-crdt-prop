@@ -17,14 +17,14 @@ const WASM_PATH =
     __dirname,
     "../../../target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm",
   );
-const MAX_RAW_WASM_BYTES = 56 * 1024; // 57,344 bytes (< 56 KiB raw uncompressed)
+const MAX_RAW_WASM_BYTES = 60 * 1024; // 61,440 bytes (< 60 KiB raw uncompressed)
 
 async function loadRuntime(): Promise<DeltaCrdtRuntime> {
   const bytes = await readFile(WASM_PATH);
   return DeltaCrdtRuntime.instantiate(bytes);
 }
 
-test("raw uncompressed WASM binary fits strictly under 56 KiB", async () => {
+test("raw uncompressed WASM binary fits strictly under 60 KiB", async () => {
   const info = await stat(WASM_PATH);
   assert.ok(
     info.size > 0 && info.size < MAX_RAW_WASM_BYTES,

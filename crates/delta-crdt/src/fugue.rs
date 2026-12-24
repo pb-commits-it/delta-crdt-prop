@@ -505,37 +505,26 @@ impl<T> Fugue<T> {
         CausalContext::from_sorted_dots(&stranded).unwrap_or_default()
     }
 
-    /// Returns a copy of `node` whose parent edge has been walked past every
-    /// ancestor in `peer_pruned` (using the pruned ancestors still held here)
-    /// and whose `right_origin` is cleared if it points into `peer_pruned`,
-    /// or `None` if the walk cannot be completed from local state.
+    /// Returns a copy of `node` whose parent edge has been resolved past every
+    /// ancestor in `peer_pruned` (with `resolver`, built over the pruned
+    /// ancestors still held here) and whose `right_origin` is cleared if it
+    /// points into `peer_pruned`, or `None` if local state cannot resolve it.
     fn attachable_copy(
-        &self,
         node: &FugueNode<T>,
         peer_pruned: &CausalContext,
+        resolver: &PrunedResolver,
     ) -> Option<FugueNode<T>>
     where
         T: Clone,
     {
-        let mut copy = node.clone();
-        let mut moved = false;
-        // Bounded walk: long pruned chains are left to later rounds, once the
-        // local replica has pruned them itself.
-        for _ in 0..64 {
-            let Some(p) = copy.parent.filter(|p| peer_pruned.contains(*p)) else {
-                break;
-            };
-            let anc = self.nodes.get(&p)?;
-            copy.parent = anc.parent;
-            copy.side = anc.side;
-            moved = true;
-        }
-        if copy.parent.is_some_and(|p| peer_pruned.contains(p)) {
+        let (parent, side, moved) = resolver.resolve(node.parent, node.side, peer_pruned);
+        if parent.is_some_and(|p| peer_pruned.contains(p)) {
             return None;
         }
-        if moved
-            || copy.side == Side::Left
-            || copy.right_origin.is_some_and(|r| peer_pruned.contains(r))
+        let mut copy = node.clone();
+        copy.parent = parent;
+        copy.side = side;
+        if moved || side == Side::Left || copy.right_origin.is_some_and(|r| peer_pruned.contains(r))
         {
             copy.right_origin = None;
         }
@@ -933,6 +922,16 @@ impl<T: Ord + Clone> Fugue<T> {
         );
         let mut raw_nodes = Vec::new();
         let mut sent = Vec::new();
+        // Memoized walk past the peer's pruned ancestors (only when needed).
+        let resolver = if peer.orphans.is_empty() {
+            None
+        } else {
+            Some(PrunedResolver::new(
+                &self.nodes,
+                &OrderedMap::new(),
+                &peer.pruned,
+            ))
+        };
         for (&dot, node) in &self.nodes {
             // Unseen nodes, plus nodes the peer reports stranded, sent as a
             // copy re-attached past the peer's pruned ancestors (skipped when
@@ -940,7 +939,10 @@ impl<T: Ord + Clone> Fugue<T> {
             let copy = if !peer.ctx.contains(dot) {
                 node.clone()
             } else if peer.orphans.contains(dot) && !self.is_stranded(node) {
-                match self.attachable_copy(node, &peer.pruned) {
+                match resolver
+                    .as_ref()
+                    .and_then(|r| Self::attachable_copy(node, &peer.pruned, r))
+                {
                     Some(copy) => copy,
                     None => continue,
                 }

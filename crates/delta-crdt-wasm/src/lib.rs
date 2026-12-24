@@ -1,4 +1,4 @@
-//! Compact (`< 56 KiB`) zero-dependency WebAssembly C-ABI bindings for `delta-crdt`.
+//! Compact (`< 60 KiB`) zero-dependency WebAssembly C-ABI bindings for `delta-crdt`.
 //!
 //! Safety architecture:
 //! - Owned Rust-side staging buffers (`input_buf` and `result_buf`) eliminate
@@ -661,9 +661,14 @@ fn dispatch_dotmap(
                 let fits = encoded
                     .as_ref()
                     .is_ok_and(|b| b.len() <= MAX_WASM_INPUT_BYTES);
-                if unbounded || fits || budget <= MIN_CHUNK_BYTES {
+                if unbounded || fits {
                     let code = store_encoded(result_buf, encoded);
                     return if code == OK && !complete { 1 } else { code };
+                }
+                if budget <= MIN_CHUNK_BYTES {
+                    // Never hand out a chunk the peer would refuse.
+                    result_buf.clear();
+                    return ERR_RESOURCE_LIMIT;
                 }
                 budget /= 2;
             }
@@ -838,9 +843,14 @@ fn dispatch_fugue(
                 let fits = encoded
                     .as_ref()
                     .is_ok_and(|b| b.len() <= MAX_WASM_INPUT_BYTES);
-                if unbounded || fits || budget <= MIN_CHUNK_BYTES {
+                if unbounded || fits {
                     let code = store_encoded(result_buf, encoded);
                     return if code == OK && !complete { 1 } else { code };
+                }
+                if budget <= MIN_CHUNK_BYTES {
+                    // Never hand out a chunk the peer would refuse.
+                    result_buf.clear();
+                    return ERR_RESOURCE_LIMIT;
                 }
                 budget /= 2;
             }

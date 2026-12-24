@@ -298,7 +298,7 @@ test("a document grown to the local limit syncs to a fresh peer in chunks", asyn
     assert.ok(a.encode().byteLength > MAX_INPUT_BYTES, "full state must exceed one message");
     let rounds = 0;
     for (;;) {
-      const { delta, complete } = a.deltaSinceChunk(b.digest(), 256 * 1024);
+      const { delta, complete } = a.deltaSinceChunk(b.digest(), 512 * 1024);
       assert.ok(delta.byteLength <= MAX_INPUT_BYTES);
       b.applyDelta(delta);
       rounds++;
@@ -485,6 +485,42 @@ test("an edit retiring many concurrent dots ships via chunked sync", async () =>
       assert.ok(rounds < 100);
     }
     assert.deepEqual(b.encode(), a.encode());
+  } finally {
+    a.free();
+    b.free();
+  }
+});
+
+test("a near-cap remote value and a removal never share an oversized chunk", async () => {
+  const rt = await loadRuntime();
+  const peerRt = await loadRuntime();
+  const a = rt.createAwOrSet();
+  const b = peerRt.createAwOrSet();
+  try {
+    b.applyDelta(a.insert(1n, "old"));
+    a.remove("old");
+    // A remote value whose message is exactly at the 1 MiB cap.
+    const build = (len: number) => {
+      const w = new Wire(0x02).ctxSingles([9]).uleb(1).uleb(len);
+      for (let i = 0; i < len; i++) w.u8(0x62);
+      return w.uleb(1).dot(9, 1).done();
+    };
+    let len = MAX_INPUT_BYTES - 32;
+    while (build(len + 1).byteLength <= MAX_INPUT_BYTES) len++;
+    const msg = build(len);
+    assert.equal(msg.byteLength, MAX_INPUT_BYTES);
+    a.applyDelta(msg);
+    let rounds = 0;
+    for (;;) {
+      const { delta, complete } = a.deltaSinceChunk(b.digest(), 0xffff_ffff);
+      assert.ok(delta.byteLength <= MAX_INPUT_BYTES, `chunk ${delta.byteLength}`);
+      b.applyDelta(delta);
+      rounds++;
+      if (complete) break;
+      assert.ok(rounds < 10);
+    }
+    assert.deepEqual(b.encode(), a.encode());
+    assert.equal(b.contains("old"), false);
   } finally {
     a.free();
     b.free();
