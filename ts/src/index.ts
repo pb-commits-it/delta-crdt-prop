@@ -203,7 +203,9 @@ export class DeltaCrdtRuntime {
     try {
       return f();
     } catch (err) {
-      if (err instanceof WebAssembly.RuntimeError) {
+      // A trap (RuntimeError) or a wasm stack overflow / out-of-range memory
+      // view (RangeError) leaves the instance in an unknown state.
+      if (err instanceof WebAssembly.RuntimeError || err instanceof RangeError) {
         this.#dead = true;
         throw new DeltaCrdtInstanceDeadError(operation, err);
       }

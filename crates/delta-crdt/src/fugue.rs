@@ -792,7 +792,9 @@ impl<T: Ord + Clone> Fugue<T> {
             pruned: CausalContext::new(),
             cleared_ro: CausalContext::new(),
             visible: delta_visible,
-            cache: OrderCache::empty(),
+            // The lone node may be an orphan inside the delta, so the delta's
+            // caches are not exact: any join into it rebuilds.
+            cache: OrderCache::default(),
         })
     }
 
@@ -1395,11 +1397,20 @@ impl<T: Ord + Clone> JoinSemilattice for Fugue<T> {
 
             // On `wasm32` the node map is a sorted `Vec`, so per-node inserts
             // cost a memmove each; large deltas take the linear merge instead.
+            // Same-dot nodes must agree on structure here; a disagreement
+            // (only possible from adversarial input) needs the symmetric merge
+            // of `join_with_pruned` to stay commutative.
             if (cfg!(not(target_arch = "wasm32")) || other.nodes.len() <= 64)
                 && other.pruned.is_subset_of(&self.pruned)
                 && other.cleared_ro.is_subset_of(&self.cleared_ro)
                 && other.nodes.iter().all(|(&d, n)| {
-                    !self.pruned.contains(d) && n.parent.is_none_or(|p| !self.pruned.contains(p))
+                    !self.pruned.contains(d)
+                        && n.parent.is_none_or(|p| !self.pruned.contains(p))
+                        && self.nodes.get(&d).is_none_or(|s| {
+                            s.parent == n.parent
+                                && s.side == n.side
+                                && (s.right_origin == n.right_origin || self.cleared_ro.contains(d))
+                        })
                 })
             {
                 self.join_fast_unpruned(other);

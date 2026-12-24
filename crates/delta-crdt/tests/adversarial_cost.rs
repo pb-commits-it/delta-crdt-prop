@@ -310,6 +310,24 @@ fn bulk_paste_and_its_remote_join_are_linear() {
 }
 
 #[test]
+fn local_edits_with_a_fragmented_own_context_are_not_quadratic() {
+    // The local replica's own dots arrive as 100k separate intervals
+    // (seq 2, 4, 6, ...); every next-dot allocation used to scan them all.
+    let n = 100_000u64;
+    let nodes: Vec<_> = (1..=n).map(|i| (dot(1, 2 * i), None, true, None)).collect();
+    let mut doc = Fugue::<char>::decode_from_slice(&fugue_message(&nodes)).unwrap();
+    let text = vec!['y'; 50_000];
+    timed("50k-char paste with 100k own intervals", || {
+        doc.insert_slice(1, 0, &text).unwrap()
+    });
+    timed("5k single inserts with 100k own intervals", || {
+        for i in 0..5_000 {
+            let _ = doc.insert(1, i, 'z').unwrap();
+        }
+    });
+}
+
+#[test]
 fn tombstone_gc_of_long_deleted_run_is_not_quadratic() {
     let n = 40_000usize;
     let mut a = Fugue::<char>::new();

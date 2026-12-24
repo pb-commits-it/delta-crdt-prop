@@ -138,13 +138,11 @@ impl CausalContext {
         &self.ranges
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Returns the `[start, end)` index range of `replica`'s intervals in
+    /// `O(log intervals)` (two binary searches, no scan over the replica).
     fn replica_bounds(&self, replica: ReplicaId) -> (usize, usize) {
         let start = self.ranges.partition_point(|&(r, _, _)| r < replica);
-        let mut end = start;
-        while end < self.ranges.len() && self.ranges[end].0 == replica {
-            end += 1;
-        }
+        let end = self.ranges.partition_point(|&(r, _, _)| r <= replica);
         (start, end)
     }
 
@@ -171,24 +169,11 @@ impl CausalContext {
 
     /// Returns the highest observed sequence number for `replica`, or `0` if none.
     pub fn max_seq(&self, replica: ReplicaId) -> u64 {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let mut max_val = 0u64;
-            for &(r, _, hi) in &self.ranges {
-                if r == replica && hi > max_val {
-                    max_val = hi;
-                }
-            }
-            max_val
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let (start, end) = self.replica_bounds(replica);
-            if start == end {
-                0
-            } else {
-                self.ranges[end - 1].2
-            }
+        let (start, end) = self.replica_bounds(replica);
+        if start == end {
+            0
+        } else {
+            self.ranges[end - 1].2
         }
     }
 

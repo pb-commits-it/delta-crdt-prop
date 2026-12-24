@@ -359,3 +359,47 @@ fn insert_slice_matches_repeated_insert() {
     assert!(f.insert_slice(1, 1, &['x']).is_err());
     assert!(f.insert_slice(1, 0, &[]).unwrap().is_bottom());
 }
+
+/// Deltas returned by `insert` may hold an orphan; joining into a delta object
+/// must order exactly like a full rebuild of the same state.
+#[test]
+fn joins_into_delta_objects_match_a_rebuild() {
+    use delta_crdt::JoinSemilattice;
+    // Child delta first, then its parent.
+    let mut source = Fugue::<char>::new();
+    let a = source.insert(1, 0, 'a').unwrap();
+    let mut b = source.insert(1, 1, 'b').unwrap();
+    b.join(&a);
+    let rebuilt = Fugue::<char>::decode_from_slice(&b.encode_to_vec().unwrap()).unwrap();
+    assert_eq!(b.to_text(), "ab");
+    assert_eq!(b.to_vec(), rebuilt.to_vec());
+    // Two concurrent root inserts joined into a delta object.
+    let mut p = Fugue::<char>::new();
+    let mut pd = p.insert(2, 0, 'B').unwrap();
+    let mut q = Fugue::<char>::new();
+    let qd = q.insert(1, 0, 'A').unwrap();
+    pd.join(&qd);
+    let rebuilt = Fugue::<char>::decode_from_slice(&pd.encode_to_vec().unwrap()).unwrap();
+    assert_eq!(pd.to_text(), rebuilt.to_text());
+    let mut merged = p.clone();
+    merged.join(&q);
+    assert_eq!(pd.to_text(), merged.to_text());
+}
+
+/// Two states that disagree on the structure of the same dot (only possible
+/// with adversarial input) must still join commutatively.
+#[test]
+fn same_dot_structure_collision_joins_commutatively() {
+    use delta_crdt::JoinSemilattice;
+    let mut x = Fugue::<char>::new();
+    let _ = x.insert(1, 0, 'a').unwrap();
+    let _ = x.insert(2, 1, 'b').unwrap();
+    let mut y = Fugue::<char>::new();
+    let _ = y.insert(2, 0, 'b').unwrap();
+    let xy = x.merged(&y);
+    let yx = y.merged(&x);
+    assert_eq!(xy, yx);
+    assert_eq!(xy.encode_to_vec().unwrap(), yx.encode_to_vec().unwrap());
+    assert_eq!(xy.to_vec(), yx.to_vec());
+    assert_eq!(xy.merged(&xy), xy);
+}
