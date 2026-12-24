@@ -505,6 +505,43 @@ impl<T> Fugue<T> {
         CausalContext::from_sorted_dots(&stranded).unwrap_or_default()
     }
 
+    /// Returns a copy of `node` whose parent edge has been walked past every
+    /// ancestor in `peer_pruned` (using the pruned ancestors still held here)
+    /// and whose `right_origin` is cleared if it points into `peer_pruned`,
+    /// or `None` if the walk cannot be completed from local state.
+    fn attachable_copy(
+        &self,
+        node: &FugueNode<T>,
+        peer_pruned: &CausalContext,
+    ) -> Option<FugueNode<T>>
+    where
+        T: Clone,
+    {
+        let mut copy = node.clone();
+        let mut moved = false;
+        // Bounded walk: long pruned chains are left to later rounds, once the
+        // local replica has pruned them itself.
+        for _ in 0..64 {
+            let Some(p) = copy.parent.filter(|p| peer_pruned.contains(*p)) else {
+                break;
+            };
+            let anc = self.nodes.get(&p)?;
+            copy.parent = anc.parent;
+            copy.side = anc.side;
+            moved = true;
+        }
+        if copy.parent.is_some_and(|p| peer_pruned.contains(p)) {
+            return None;
+        }
+        if moved
+            || copy.side == Side::Left
+            || copy.right_origin.is_some_and(|r| peer_pruned.contains(r))
+        {
+            copy.right_origin = None;
+        }
+        Some(copy)
+    }
+
     fn is_stranded(&self, node: &FugueNode<T>) -> bool {
         node.parent.is_some_and(|p| self.pruned.contains(p))
             || (node.side == Side::Right
@@ -897,20 +934,26 @@ impl<T: Ord + Clone> Fugue<T> {
         let mut raw_nodes = Vec::new();
         let mut sent = Vec::new();
         for (&dot, node) in &self.nodes {
-            // Unseen nodes, plus nodes the peer reports stranded when the
-            // local copy can re-attach them.
-            let wanted =
-                !peer.ctx.contains(dot) || (peer.orphans.contains(dot) && !self.is_stranded(node));
-            if !wanted {
+            // Unseen nodes, plus nodes the peer reports stranded, sent as a
+            // copy re-attached past the peer's pruned ancestors (skipped when
+            // no such copy can be built here, so sync always progresses).
+            let copy = if !peer.ctx.contains(dot) {
+                node.clone()
+            } else if peer.orphans.contains(dot) && !self.is_stranded(node) {
+                match self.attachable_copy(node, &peer.pruned) {
+                    Some(copy) => copy,
+                    None => continue,
+                }
+            } else {
                 continue;
-            }
-            let w = weight(node);
+            };
+            let w = weight(&copy);
             if used > 0 && used.saturating_add(w) > budget {
                 complete = false;
                 break;
             }
             used = used.saturating_add(w);
-            raw_nodes.push((dot, node.clone()));
+            raw_nodes.push((dot, copy));
             sent.push(dot);
         }
         // `ctx \ peer.ctx` is exactly the unseen nodes plus unseen pruned dots.

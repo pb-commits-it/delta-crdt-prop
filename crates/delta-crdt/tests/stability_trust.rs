@@ -182,3 +182,41 @@ fn fugue_digest_orphans_field_is_backward_compatible() {
     padded.extend_from_slice(&w.into_bytes());
     assert!(FugueDigest::decode_from_slice(&padded).is_err());
 }
+
+/// A peer that still holds the pruned parent must send the stranded child
+/// re-attached past it, and chunked sync must make progress either way.
+#[test]
+fn stranded_child_is_repaired_by_a_peer_that_still_has_the_parent() {
+    let (mut docs, del_x, ins_y) = concurrent_delete_and_insert();
+    docs[0].join(&del_x);
+    let mut tracker = StabilityTracker::new([1, 2, 3]);
+    assert!(tracker.observe_from(1, &wire_roundtrip(&docs[0].stability_report(1))));
+    tracker.observe_local(2, docs[1].context(), docs[1].deleted_context());
+    assert!(tracker.observe_from(3, &wire_roundtrip(&docs[1].stability_report(3))));
+    let gc = docs[1].compact_tombstones(&tracker);
+    assert!(!gc.is_bottom());
+    // B gets `y` after pruning `x`; A gets `y` but not B's GC delta.
+    docs[1].join(&ins_y);
+    docs[0].join(&ins_y);
+    assert!(!docs[1].orphan_context().is_empty());
+    // Chunked A -> B sync, one node per chunk, must finish and repair B.
+    let mut rounds = 0;
+    loop {
+        let (delta, complete) = docs[0].delta_since_bounded(&docs[1].digest(), 1, |_| 1);
+        let delta = Fugue::<char>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap();
+        docs[1].join(&delta);
+        rounds += 1;
+        if complete {
+            break;
+        }
+        assert!(rounds < 50, "chunked sync did not progress");
+    }
+    assert_eq!(docs[1].to_text(), "y");
+    assert!(docs[1].orphan_context().is_empty());
+    docs[2].join(&del_x);
+    anti_entropy(&mut docs, 3);
+    for d in &docs {
+        assert_eq!(d.to_text(), "y");
+        assert_eq!(d.encode_to_vec().unwrap(), docs[0].encode_to_vec().unwrap());
+    }
+}
