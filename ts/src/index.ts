@@ -49,8 +49,11 @@ export const WasmErrorCode = {
   ResourceLimit: -10,
 } as const;
 
-/** Largest payload (bytes) the WASM runtime accepts in a single call. */
+/** Largest delta or value (bytes) the WASM runtime accepts in a single call. */
 export const MAX_INPUT_BYTES = 1024 * 1024;
+
+/** Largest digest or stability report (bytes) the WASM runtime accepts. */
+export const MAX_DIGEST_BYTES = 8 * 1024 * 1024;
 
 export type WasmErrorCodeValue =
   (typeof WasmErrorCode)[keyof typeof WasmErrorCode];
@@ -294,8 +297,8 @@ export class DeltaCrdtRuntime {
   }
 
   /** @internal */
-  stageInput(bytes: Uint8Array): number {
-    if (bytes.byteLength > MAX_INPUT_BYTES) {
+  stageInput(bytes: Uint8Array, limit: number = MAX_INPUT_BYTES): number {
+    if (bytes.byteLength > limit) {
       throw new DeltaCrdtError(WasmErrorCode.ResourceLimit, "stageInput");
     }
     return this.#guard("stageInput", () => {
@@ -354,7 +357,7 @@ abstract class BaseCrdtHandle {
   }
 
   deltaSince(peerDigest: Uint8Array): Uint8Array {
-    const len = this.rt.stageInput(peerDigest);
+    const len = this.rt.stageInput(peerDigest, MAX_DIGEST_BYTES);
     this.rt.call(OP.DeltaSince, this.handle, len, 0, 0n, 0n, "deltaSince");
     return this.rt.copyResult();
   }
@@ -376,7 +379,7 @@ abstract class BaseCrdtHandle {
     if (max === 0) {
       throw new RangeError("maxBytes must be at least 1");
     }
-    const len = this.rt.stageInput(peerDigest);
+    const len = this.rt.stageInput(peerDigest, MAX_DIGEST_BYTES);
     const rc = this.rt.call(
       OP.DeltaSince,
       this.handle,
@@ -530,7 +533,7 @@ export class StabilityTrackerHandle {
    */
   observe(sender: bigint, reportWire: Uint8Array): boolean {
     const from = assertU64(sender, "sender");
-    const len = this.#rt.stageInput(reportWire);
+    const len = this.#rt.stageInput(reportWire, MAX_DIGEST_BYTES);
     return (
       this.#rt.call(
         OP.StabilityObserve,

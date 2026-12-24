@@ -984,17 +984,27 @@ impl<T: Ord + Clone> Fugue<T> {
         self.visible.extend(run);
         self.visible[index + 1..].rotate_right(len);
         self.cache.hint = index + values.len() - 1;
-        let ctx = CausalContext::from_sorted_dots(
-            &raw_nodes.iter().map(|(d, _)| *d).collect::<Vec<Dot>>(),
-        )
-        .unwrap_or_default();
-        Ok(Self::from_raw_parts(
-            raw_nodes,
+        let dots: Vec<Dot> = raw_nodes.iter().map(|(d, _)| *d).collect();
+        let ctx = CausalContext::from_sorted_dots(&dots).unwrap_or_default();
+        // The delta is a chain hanging off the first node. Inside the delta
+        // that node is ready only when it has no anchors (empty document);
+        // then the whole chain is visible in order, otherwise none of it is.
+        // Setting this directly avoids a rebuild of a possibly huge paste.
+        let first = &raw_nodes[0].1;
+        let visible = if first.parent.is_none() && first.right_origin.is_none() {
+            dots
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            nodes: OrderedMap::from_sorted_unique(raw_nodes),
             ctx,
-            CausalContext::new(),
-            CausalContext::new(),
-            CausalContext::new(),
-        ))
+            deleted: CausalContext::new(),
+            pruned: CausalContext::new(),
+            cleared_ro: CausalContext::new(),
+            visible,
+            cache: OrderCache::default(),
+        })
     }
 
     /// Deletes the visible element at `index` (`index < self.len()`), stripping

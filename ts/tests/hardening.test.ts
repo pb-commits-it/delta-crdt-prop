@@ -368,6 +368,49 @@ test("a huge chunk request on a full document is bounded, never traps", async ()
   }
 });
 
+test("a bulk paste larger than the heap can absorb is refused up front", async () => {
+  const rt = await loadRuntime();
+  const f = rt.createFugueText();
+  try {
+    assert.throws(
+      () => f.insertText(1n, 0, "a".repeat(300_000)),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+    );
+    assert.equal(rt.isDead, false);
+    f.insertText(1n, 0, "a".repeat(100_000));
+    assert.equal(f.len(), 100_000);
+  } finally {
+    f.free();
+  }
+});
+
+test("digests above 1 MiB are accepted for (chunked) sync", async () => {
+  const rt = await loadRuntime();
+  const peerRt = await loadRuntime();
+  const s = rt.createAwOrSet();
+  const peer = peerRt.createAwOrSet();
+  try {
+    // 91k single-dot replicas: the peer's digest exceeds 1 MiB.
+    const n = 91_000;
+    const w = new Wire(0x02).ctxSingles(Array.from({ length: n }, (_, i) => i + 1)).uleb(1);
+    w.uleb(1).u8(0x61).uleb(n);
+    for (let r = 1; r <= n; r++) w.dot(r, 1);
+    peer.applyDelta(w.done());
+    const digest = peer.digest();
+    assert.ok(digest.byteLength > MAX_INPUT_BYTES, `${digest.byteLength}`);
+    s.insert(500_000n, "b");
+    const { delta, complete } = s.deltaSinceChunk(digest, 64 * 1024);
+    assert.equal(complete, true);
+    peer.applyDelta(delta);
+    assert.deepEqual(peer.elements(), ["a", "b"]);
+    assert.ok(s.deltaSince(digest).byteLength > 0);
+  } finally {
+    s.free();
+    peer.free();
+  }
+});
+
 test("a trapped instance is reported dead instead of failing silently", async () => {
   const bytes = await readFile(WASM_PATH);
   const original = WebAssembly.instantiate;

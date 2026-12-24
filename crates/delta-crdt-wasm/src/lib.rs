@@ -92,8 +92,16 @@ const ERR_ALLOC_FAILED: i32 = -9;
 /// Input too large, or not enough heap headroom to process it safely.
 const ERR_RESOURCE_LIMIT: i32 = -10;
 
-/// Largest staged input accepted by [`wasm_input_prepare`] (1 MiB).
+/// Largest delta / value input accepted by any call (1 MiB).
 pub const MAX_WASM_INPUT_BYTES: usize = 1024 * 1024;
+/// Largest staged input overall: digests and stability reports (contexts
+/// only, so they decode compactly) may be up to 8 MiB.
+pub const MAX_STAGED_INPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Decode expansion of a context-only input (digest, stability report).
+const CONTEXT_EXPANSION: usize = 6;
+/// Peak heap per input byte of a text insert (each byte may become one node
+/// plus its delta copy, ordering caches and encoding).
+const TEXT_INSERT_EXPANSION: usize = 384;
 /// Largest input for a local insert / put / write, leaving room for the
 /// delta's header, contexts and dot so a single-value delta always fits a
 /// peer's input cap.
@@ -406,13 +414,25 @@ fn unpack_handle(handle: u32) -> Result<(u32, usize), i32> {
 /// a growth limit can still be read, exported, synced out in chunks, edited
 /// down and freed: the largest state a single permitted growing call can
 /// leave behind (about 35 MiB) still passes the `1.5x` check.
-fn within_budget(input_len: usize, live_halves: usize, extra: usize) -> bool {
+fn within_budget(input_scratch: usize, live_halves: usize, extra: usize) -> bool {
     let in_use = heap_in_use();
     (in_use / 2)
         .saturating_mul(live_halves)
-        .saturating_add(input_len.saturating_mul(DECODE_EXPANSION))
+        .saturating_add(input_scratch)
         .saturating_add(extra)
         <= alloc_limit()
+}
+
+/// Largest staged input `op` accepts, and its heap cost per input byte.
+const fn op_input_limits(op: u32) -> (usize, usize) {
+    match op {
+        OP_DELTA_SINCE | OP_STABILITY_OBSERVE => (MAX_STAGED_INPUT_BYTES, CONTEXT_EXPANSION),
+        OP_FUGUE_INSERT_TEXT => (MAX_LOCAL_INPUT_BYTES, TEXT_INSERT_EXPANSION),
+        OP_AWORSET_INSERT | OP_MVREG_WRITE | OP_LWWMAP_PUT => {
+            (MAX_LOCAL_INPUT_BYTES, DECODE_EXPANSION)
+        }
+        _ => (MAX_WASM_INPUT_BYTES, DECODE_EXPANSION),
+    }
 }
 
 /// Live-heap multiplier (in halves) required by `op`; `0` means exempt.
@@ -854,7 +874,7 @@ pub extern "C" fn wasm_input_prepare(len: u32) -> u32 {
             rt.last_error = OK;
             return 0;
         }
-        if n > MAX_WASM_INPUT_BYTES {
+        if n > MAX_STAGED_INPUT_BYTES {
             rt.last_error = ERR_RESOURCE_LIMIT;
             return 0;
         }
@@ -913,9 +933,11 @@ pub extern "C" fn crdt_call(
         } else {
             0
         };
-        let local_too_big = halves == 8 && rt.input_buf.len() > MAX_LOCAL_INPUT_BYTES;
+        let (input_cap, input_factor) = op_input_limits(op);
+        let input_len = rt.input_buf.len();
         let code = if halves == 0
-            || (!local_too_big && within_budget(rt.input_buf.len(), halves, chunk_extra))
+            || (input_len <= input_cap
+                && within_budget(input_len.saturating_mul(input_factor), halves, chunk_extra))
         {
             dispatch_call(rt, op, handle, arg0, arg1, val0, val1)
         } else {
@@ -1076,8 +1098,19 @@ mod tests {
         let _serial = RUNTIME_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(wasm_input_prepare((MAX_WASM_INPUT_BYTES + 1) as u32), 0);
+        assert_eq!(wasm_input_prepare((MAX_STAGED_INPUT_BYTES + 1) as u32), 0);
         assert_eq!(wasm_last_error(), ERR_RESOURCE_LIMIT);
+        // A digest-sized input stages, but no delta may be that large.
+        let h = crdt_call(OP_CREATE, 0, KIND_FUGUE, 0, 0, 0);
+        assert!(h > 0);
+        let h = u32::try_from(h).unwrap();
+        let len = MAX_WASM_INPUT_BYTES + 1;
+        assert_ne!(wasm_input_prepare(u32::try_from(len).unwrap()), 0);
+        assert_eq!(
+            crdt_call(OP_APPLY_DELTA, h, u32::try_from(len).unwrap(), 0, 0, 0),
+            ERR_RESOURCE_LIMIT
+        );
+        assert_eq!(crdt_call(OP_FREE, h, 0, 0, 0, 0), OK);
     }
 
     #[test]
