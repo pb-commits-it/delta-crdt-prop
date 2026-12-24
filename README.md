@@ -1,6 +1,6 @@
 # `delta-crdt-prop`
 
-Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, and `Fugue` maximal-non-interleaving sequence/text) in `#![no_std]` + `alloc` safe Rust (`#![forbid(unsafe_code)]`, MSRV `1.85.0`), compiled to both native Rust and a `< 60 KiB` raw WebAssembly module (`53,483` B ≈ `52.2 KiB` raw / `24.2 KiB` gzipped on stable; `56,230` B ≈ `54.9 KiB` on MSRV) with a zero-runtime-dependency TypeScript SDK, a deterministic 8-peer 500,000-operation network-chaos proof suite, and an adversarial CPU-cost suite: every merge, decode, rebuild and GC path is `O(n log n)` worst case.
+Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, and `Fugue` maximal-non-interleaving sequence/text) in `#![no_std]` + `alloc` safe Rust (`#![forbid(unsafe_code)]`, MSRV `1.85.0`), compiled to both native Rust and a `< 60 KiB` raw WebAssembly module (`53,544` B ≈ `52.3 KiB` raw / `24.2 KiB` gzipped on stable; `56,312` B ≈ `55.0 KiB` on MSRV) with a zero-runtime-dependency TypeScript SDK, a deterministic 8-peer 500,000-operation network-chaos proof suite, and an adversarial CPU-cost suite: every merge, decode, rebuild and GC path is `O(n log n)` worst case.
 
 ## Why Delta-State Causal CRDTs
 
@@ -27,7 +27,7 @@ Full-document CRDT frameworks carry large dependency graphs and multi-hundred-ki
                 └───────┬───────┴──────┬───────┴─────┬──────┴─────┬─────┘
                         │              │             │            │
           ┌─────────────▼──────────────▼─────────────▼────────────▼─────────────┐
-          │   crates/delta-crdt-wasm (no_std cdylib, 53,483 B raw .wasm)            │
+          │   crates/delta-crdt-wasm (no_std cdylib, 53,544 B raw .wasm)            │
           │   Owned I/O · Generational handles · Heap budget · 64 MiB freelist  │
           └─────────────────────────────┬───────────────────────────────────────┘
                                         ▼
@@ -126,20 +126,20 @@ try {
 
 ## Measured Verification & Benchmarks
 
-All measurements below are **CPU-only** on one Linux `x86_64` host (Rust `1.100.1` `--release` and MSRV `1.85.0`, Node.js `v24.8.0`). **GPU: not measured.** The host was shared and heavily loaded throughout (1-min load average `37.0`–`39.1` during this run, recorded per block), so absolute latencies are pessimistic and noisy; the convergence digests, counts and sizes are deterministic.
+All measurements below are **CPU-only** on one Linux `x86_64` host (Rust `1.100.1` `--release` and MSRV `1.85.0`, Node.js `v24.8.0`). **GPU: not measured.** The host was shared and loaded throughout (1-min load average `19.6`–`19.8` during this run, recorded per block; it never fell below 8 during the work), so absolute latencies are pessimistic and noisy; the convergence digests, counts and sizes are deterministic.
 
 ### 1. WebAssembly Binary Size (`< 60 KiB` Raw Gate)
 
 | Toolchain | Raw `.wasm` (`wasm-opt -Oz`) | Gzipped (`gzip -9`) | Gate (`< 61,440 B` = 60 KiB) |
 |---|---:|---:|---|
-| Rust `1.100.1` (`stable`) | **`53,483` B** (`52.23 KiB`) | `24,743` B (`24.16 KiB`) | PASS (`7,957` B headroom) |
-| Rust `1.85.0` (MSRV) | **`56,230` B** (`54.91 KiB`) | `25,782` B (`25.18 KiB`) | PASS (`5,210` B headroom) |
+| Rust `1.100.1` (`stable`) | **`53,544` B** (`52.29 KiB`) | `24,783` B (`24.20 KiB`) | PASS (`7,896` B headroom) |
+| Rust `1.85.0` (MSRV) | **`56,312` B** (`54.99 KiB`) | `25,871` B (`25.26 KiB`) | PASS (`5,128` B headroom) |
 
 The worst-case-bounded algorithms (order-maintenance rebuild, worklist GC, memoized pruned-parent resolution, incremental placement, bounded sync, resource budgeting) cost about 20 KiB over the earlier 35 KiB build.
 
 ### 2. Deterministic 8-Peer 500,000-Op Network-Chaos Proof
 
-Command: `./target/release/delta-crdt-sim chaos-proof --peers 8 --ops 500000 --seed 202612230030` (1-min load `37.0`, elapsed `5.691 s`, `87,860 ops/s`):
+Command: `./target/release/delta-crdt-sim chaos-proof --peers 8 --ops 500000 --seed 202612230030` (1-min load `19.8`, elapsed `2.845 s`, `175,718 ops/s`):
 
 - **Chaos injected:** `567,662` canonical wire packets sent (`39.2 MB` total), `268,051` delivered, `334,696` dropped (rotating 2-way, 3-way, and asymmetric-ring partitions across `200` epochs + `20%` probabilistic loss), `35,085` duplicated (`15%`), `223,571` out-of-order delayed (`0..=24` ticks), `335` decentralized `delta_since` rounds, `2,696` `compact_tombstones` GC runs. Stability reports are accepted only from their own sender (`observe_from`).
 - **Post-heal convergence:** `100%` bit-identical across all 8 peers (`PartialEq`, canonical wire bytes, and FIPS 180-4 SHA-256 digest); the digests are identical to the pre-hardening build:
@@ -154,7 +154,7 @@ Command: `./target/release/delta-crdt-sim chaos-proof --peers 8 --ops 500000 --s
 
 ### 3. Adversarial Property & Wire Parser Fuzzing
 
-Command: `./target/release/delta-crdt-sim lattice-fuzz --trials 250 --wire-cases 15000 --seed 202612230031` (`0.016 s`, 1-min load `39.1`):
+Command: `./target/release/delta-crdt-sim lattice-fuzz --trials 250 --wire-cases 15000 --seed 202612230031` (`0.017 s`, 1-min load `19.8`):
 
 - **Semilattice laws:** `250` randomized 3-way trials across `CausalContext`, `AW-ORSet`, `MV-Register`, `LWW-Map`, and `Fugue` (commutativity, associativity, idempotence, bottom identity, $\delta \sqsubseteq S$, and wire-roundtripped `delta_since` equivalence including asymmetric GC and out-of-order deletes) — `100%` PASS.
 - **Wire parser fuzzing:** `15,000` adversarial inputs across all 8 wire tags — `14,790` clean `Err(WireError)`, `210` structurally valid mutations `100%` canonical roundtrip verified, **`0` panics**.
@@ -163,36 +163,36 @@ Command: `./target/release/delta-crdt-sim lattice-fuzz --trials 250 --wire-cases
 
 ### 4. Adversarial CPU Cost (Single Valid Messages)
 
-Command: `./target/release/delta-crdt-sim adversarial-report` (1-min load `39.1`). "Before" figures were measured on the pre-hardening build on the same kind of host:
+Command: `./target/release/delta-crdt-sim adversarial-report` (1-min load `19.6`). "Before" figures were measured on the pre-hardening build on the same kind of host:
 
 | Scenario | Payload | Before | Now |
 |---|---:|---:|---:|
-| `AwOrSet` decode, 1M split replicas | 9.97 MB | 110.4 s | **121 ms** |
-| `AwOrSet` digest of that state | — | (same cost again) | **50 ms** |
-| `Fugue` decode, 300k-deep chain + 100k `right_origin` siblings | 5.35 MB | 26.6 s | **306 ms** |
-| `Fugue` decode, 100k mutually referencing `right_origin` pairs | 4.57 MB | quadratic | **135 ms** |
-| `Fugue` decode, 40k zigzag-sequence chain (WASM) | 487 KB | 41.8 s | **12 ms** native / < 0.3 s WASM |
+| `AwOrSet` decode, 1M split replicas | 9.97 MB | 110.4 s | **120 ms** |
+| `AwOrSet` digest of that state | — | (same cost again) | **45 ms** |
+| `Fugue` decode, 300k-deep chain + 100k `right_origin` siblings | 5.35 MB | 26.6 s | **219 ms** |
+| `Fugue` decode, 100k mutually referencing `right_origin` pairs | 4.57 MB | quadratic | **142 ms** |
+| `Fugue` decode, 40k zigzag-sequence chain (WASM) | 487 KB | 41.8 s | **10 ms** native / < 0.3 s WASM |
 | Remote single-character delta, 80k-char doc | — | 4.8 ms | **0.014 ms** |
-| Local 100k-char paste into a 100k-char doc (`insert_slice`) | — | quadratic | **19 ms** |
-| Remote join of that paste | — | — | **191 ms** |
-| GC of a fully deleted 100k-char run | — | quadratic (613 s for 40k, debug) | **28 ms** |
+| Local 100k-char paste into a 100k-char doc (`insert_slice`) | — | quadratic | **10 ms** |
+| Remote join of that paste | — | — | **85 ms** |
+| GC of a fully deleted 100k-char run | — | quadratic (613 s for 40k, debug) | **25 ms** |
 
 WASM: a 9.97 MB message is refused with `ResourceLimit` instead of trapping, and the instance stays usable; a document grown to the local limit reaches a fresh peer through `deltaSinceChunk`.
 
 ### 5. CPU Microbenchmarks & Delta Wire Compression
 
-Command: `./target/release/delta-crdt-sim bench-report --samples 1000` (CPU-only; GPU: not measured; 1-min load `39.1`; tails are dominated by host contention):
+Command: `./target/release/delta-crdt-sim bench-report --samples 1000` (CPU-only; GPU: not measured; 1-min load `19.8`; tails are dominated by host contention):
 
 | Operation | p50 (ns) | p95 (ns) | p99 (ns) | mean (ns) |
 |---|---:|---:|---:|---:|
-| `AW-ORSet` insert ($N = 1{,}000$) | 307.1 | 406.1 | 811.2 | 334.3 |
-| `AW-ORSet` delta join ($N = 1{,}000$) | 11,621.7 | 14,219.2 | 61,918.7 | 13,082.8 |
-| `MV-Register` write | 133.2 | 272.1 | 651.4 | 787.7 |
-| `MV-Register` delta join | 33.2 | 44.6 | 64.3 | 285.8 |
-| `LWW-Map` put ($N = 1{,}000$) | 255.8 | 360.7 | 497.5 | 821.1 |
-| `LWW-Map` delta join ($N = 1{,}000$) | 7,029.9 | 7,591.9 | 185,499.1 | 12,204.0 |
-| `Fugue` insert ($N = 500$) | 368.2 | 714.0 | 1,021.8 | 443.5 |
-| `Fugue` delta join ($N = 500$) | 301.0 | 551.0 | 1,363.0 | 356.3 |
+| `AW-ORSet` insert ($N = 1{,}000$) | 309.0 | 392.3 | 424.2 | 341.7 |
+| `AW-ORSet` delta join ($N = 1{,}000$) | 11,238.8 | 12,129.3 | 83,684.1 | 12,233.9 |
+| `MV-Register` write | 147.1 | 252.2 | 284.0 | 156.1 |
+| `MV-Register` delta join | 40.1 | 47.6 | 56.8 | 41.1 |
+| `LWW-Map` put ($N = 1{,}000$) | 263.0 | 335.7 | 394.5 | 271.9 |
+| `LWW-Map` delta join ($N = 1{,}000$) | 7,112.8 | 7,381.2 | 7,554.7 | 7,216.4 |
+| `Fugue` insert ($N = 500$) | 328.2 | 661.2 | 1,044.5 | 369.6 |
+| `Fugue` delta join ($N = 500$) | 300.0 | 581.0 | 1,303.0 | 355.7 |
 
 `Fugue` delta join no longer rebuilds the document (previously ~24 µs p50 at `N = 500`).
 
