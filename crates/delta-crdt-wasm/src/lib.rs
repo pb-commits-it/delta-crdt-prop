@@ -94,6 +94,18 @@ const ERR_RESOURCE_LIMIT: i32 = -10;
 
 /// Largest staged input accepted by [`wasm_input_prepare`] (1 MiB).
 pub const MAX_WASM_INPUT_BYTES: usize = 1024 * 1024;
+/// Largest input for a local insert / put / write, leaving room for the
+/// delta's header, contexts and dot so a single-value delta always fits a
+/// peer's input cap.
+const MAX_LOCAL_INPUT_BYTES: usize = MAX_WASM_INPUT_BYTES - 64 * 1024;
+/// Largest byte budget of one bounded `delta_since` chunk.
+const MAX_CHUNK_BYTES: usize = MAX_WASM_INPUT_BYTES - 64 * 1024;
+/// Upper bound on one encoded Fugue node (dot, parent, side, origin, char).
+const FUGUE_NODE_WIRE_BYTES: usize = 48;
+/// Upper bound on the per-value wire overhead of a dot-store entry.
+const WIRE_ITEM_OVERHEAD: usize = 48;
+/// Transient heap per chunk byte (selected clones, delta rebuild, encoding).
+const CHUNK_EXPANSION: usize = 8;
 /// Assumed worst-case in-memory bytes per input byte while decoding and
 /// joining (measured peaks reach ~30x; the extra margin covers minimal-size
 /// dot-store entries).
@@ -384,7 +396,8 @@ fn unpack_handle(handle: u32) -> Result<(u32, usize), i32> {
 }
 
 /// Returns `true` when the heap can absorb `input_len` bytes of worst-case
-/// decode expansion plus `live_halves / 2` times everything currently live.
+/// decode expansion, `extra` bytes of call-specific scratch, and
+/// `live_halves / 2` times everything currently live.
 ///
 /// Merges and other growing calls use `3x` the live heap (a growing `Vec`
 /// briefly holds its old and doubled buffers, and merges / rebuilds allocate
@@ -393,11 +406,12 @@ fn unpack_handle(handle: u32) -> Result<(u32, usize), i32> {
 /// a growth limit can still be read, exported, synced out in chunks, edited
 /// down and freed: the largest state a single permitted growing call can
 /// leave behind (about 35 MiB) still passes the `1.5x` check.
-fn within_budget(input_len: usize, live_halves: usize) -> bool {
+fn within_budget(input_len: usize, live_halves: usize, extra: usize) -> bool {
     let in_use = heap_in_use();
     (in_use / 2)
         .saturating_mul(live_halves)
         .saturating_add(input_len.saturating_mul(DECODE_EXPANSION))
+        .saturating_add(extra)
         <= alloc_limit()
 }
 
@@ -565,9 +579,14 @@ fn encode_dot_map_digest(map: &ByteMap) -> Result<Vec<u8>, WireError> {
     encode_contexts(WireTag::CausalDigest, None, &[map.context(), &live])
 }
 
-/// `delta_since` chunk size from `arg1` (`0` = unlimited).
-fn max_items(arg1: u32) -> usize {
-    if arg1 == 0 { usize::MAX } else { arg1 as usize }
+/// Byte budget of one `delta_since` chunk from `arg1` (`0` = unlimited),
+/// clamped so a chunk always fits a peer's [`MAX_WASM_INPUT_BYTES`] cap.
+fn chunk_bytes(arg1: u32) -> usize {
+    if arg1 == 0 {
+        usize::MAX
+    } else {
+        (arg1 as usize).min(MAX_CHUNK_BYTES)
+    }
 }
 
 fn to_i32(n: usize) -> i32 {
@@ -606,7 +625,9 @@ fn dispatch_dotmap(
             let Ok(peer) = CausalDigest::decode_from_slice(input) else {
                 return ERR_WIRE_DECODE;
             };
-            let (delta, complete) = map.delta_since_bounded(&peer, max_items(arg1));
+            let (delta, complete) = map.delta_since_bounded(&peer, chunk_bytes(arg1), |k, lv| {
+                k.len() + lv.value.len() + WIRE_ITEM_OVERHEAD
+            });
             let code = store_encoded(result_buf, encode_dot_map(kind, &delta));
             return if code == OK && !complete { 1 } else { code };
         }
@@ -771,7 +792,8 @@ fn dispatch_fugue(
             let Ok(peer) = FugueDigest::decode_from_slice(input) else {
                 return ERR_WIRE_DECODE;
             };
-            let (delta, complete) = fugue.delta_since_bounded(&peer, max_items(arg1));
+            let (delta, complete) =
+                fugue.delta_since_bounded(&peer, chunk_bytes(arg1), |_| FUGUE_NODE_WIRE_BYTES);
             let code = store_encoded(result_buf, delta.encode_to_vec());
             return if code == OK && !complete { 1 } else { code };
         }
@@ -885,7 +907,16 @@ pub extern "C" fn crdt_call(
 ) -> i32 {
     state_lock::with_runtime_i32(|rt| {
         let halves = op_live_halves(op, arg1);
-        let code = if halves == 0 || within_budget(rt.input_buf.len(), halves) {
+        // A bounded sync chunk's own work, and the input of a local edit.
+        let chunk_extra = if op == OP_DELTA_SINCE && arg1 > 0 {
+            chunk_bytes(arg1).saturating_mul(CHUNK_EXPANSION)
+        } else {
+            0
+        };
+        let local_too_big = halves == 8 && rt.input_buf.len() > MAX_LOCAL_INPUT_BYTES;
+        let code = if halves == 0
+            || (!local_too_big && within_budget(rt.input_buf.len(), halves, chunk_extra))
+        {
             dispatch_call(rt, op, handle, arg0, arg1, val0, val1)
         } else {
             ERR_RESOURCE_LIMIT

@@ -439,7 +439,7 @@ fn bounded_delta_chunks_converge_like_one_delta() {
         let chunk = 1 + trial % 7;
         let (mut rounds, mut done) = (0, false);
         while !done {
-            let (delta, complete) = a.delta_since_bounded(&b.digest(), chunk);
+            let (delta, complete) = a.delta_since_bounded(&b.digest(), chunk, |_| 1);
             let delta = Fugue::<char>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap();
             b.join(&delta);
             done = complete;
@@ -448,7 +448,7 @@ fn bounded_delta_chunks_converge_like_one_delta() {
         }
         let mut done = false;
         while !done {
-            let (delta, complete) = ma.delta_since_bounded(&mb.digest(), chunk);
+            let (delta, complete) = ma.delta_since_bounded(&mb.digest(), chunk, |_, _| 1);
             let delta =
                 LwwMap::<u8, u8>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap();
             mb.join(&delta);

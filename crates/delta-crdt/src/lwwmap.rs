@@ -249,28 +249,38 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         }
     }
 
-    /// Like [`DeltaCrdt::delta_since`], but carries at most `max_values`
-    /// `(dot, value)` entries, returning `(delta, complete)`.
+    /// Like [`DeltaCrdt::delta_since`], but carries `(dot, value)` entries
+    /// only up to a total `weight` of `budget` (at least one entry),
+    /// returning `(delta, complete)`. Use `|_, _| 1` to bound the entry count,
+    /// or an encoded-size estimate to bound message bytes.
     ///
     /// Live dots left out of a chunk are also left out of its context, so the
     /// peer never mistakes them for removals; applying the chunk and asking
     /// again with the peer's new digest yields the next chunk.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn delta_since_bounded(&self, peer: &CausalDigest, max_values: usize) -> (Self, bool) {
+    pub fn delta_since_bounded(
+        &self,
+        peer: &CausalDigest,
+        budget: usize,
+        weight: impl Fn(&K, &LwwValue<V>) -> usize,
+    ) -> (Self, bool) {
         let my_live = self.live_context();
         let mut raw_entries = Vec::new();
         let mut included: Vec<Dot> = Vec::new();
         let mut complete = true;
+        let mut used = 0usize;
         for (key, vals) in &self.entries {
             let mut unseen: DotValues<V> = Vec::new();
             for (d, lv) in vals {
                 if peer.ctx.contains(*d) {
                     continue;
                 }
-                if included.len() >= max_values {
+                let w = weight(key, lv);
+                if used > 0 && used.saturating_add(w) > budget {
                     complete = false;
                     break;
                 }
+                used = used.saturating_add(w);
                 unseen.push((*d, lv.clone()));
                 included.push(*d);
             }
@@ -423,7 +433,7 @@ impl<K: Ord + Clone, V: Ord + Clone> DeltaCrdt for LwwMap<K, V> {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn delta_since(&self, peer: &Self::Digest) -> Self {
-        self.delta_since_bounded(peer, usize::MAX).0
+        self.delta_since_bounded(peer, usize::MAX, |_, _| 1).0
     }
 }
 

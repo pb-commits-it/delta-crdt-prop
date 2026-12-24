@@ -847,19 +847,27 @@ impl<T: Ord + Clone> Fugue<T> {
         })
     }
 
-    /// Like [`DeltaCrdt::delta_since`], but carries at most `max_nodes`
-    /// structural nodes, returning `(delta, complete)`.
+    /// Like [`DeltaCrdt::delta_since`], but carries structural nodes only up
+    /// to a total `weight` of `budget` (at least one node), returning
+    /// `(delta, complete)`. Use `|_| 1` to bound the node count, or an
+    /// encoded-size estimate to bound message bytes.
     ///
     /// Every chunk is a valid sub-state (`δ ⊑ self`); applying it and asking
     /// again with the peer's new digest yields the next chunk, so a large
     /// state can reach a peer in messages of bounded size. `complete` is
     /// `false` while nodes remain. Context differences (`deleted`, `pruned`,
     /// `cleared_ro`) are interval-compressed and sent whole in every chunk.
-    pub fn delta_since_bounded(&self, peer: &FugueDigest, max_nodes: usize) -> (Self, bool) {
+    pub fn delta_since_bounded(
+        &self,
+        peer: &FugueDigest,
+        budget: usize,
+        weight: impl Fn(&FugueNode<T>) -> usize,
+    ) -> (Self, bool) {
         let delta_cleared_ro = self.cleared_ro.difference(&peer.cleared_ro);
         let mut raw_nodes = Vec::new();
         let mut sent = Vec::new();
         let mut complete = true;
+        let mut used = 0usize;
         for (&dot, node) in &self.nodes {
             // Unseen nodes, plus nodes the peer reports stranded when the
             // local copy can re-attach them.
@@ -868,10 +876,12 @@ impl<T: Ord + Clone> Fugue<T> {
             if !wanted {
                 continue;
             }
-            if raw_nodes.len() >= max_nodes {
+            let w = weight(node);
+            if used > 0 && used.saturating_add(w) > budget {
                 complete = false;
                 break;
             }
+            used = used.saturating_add(w);
             raw_nodes.push((dot, node.clone()));
             sent.push(dot);
         }
@@ -1567,7 +1577,7 @@ impl<T: Ord + Clone> DeltaCrdt for Fugue<T> {
     /// never attach that child on its own; the re-sent structure, merged with
     /// its copy, re-attaches it.
     fn delta_since(&self, peer: &Self::Digest) -> Self {
-        self.delta_since_bounded(peer, usize::MAX).0
+        self.delta_since_bounded(peer, usize::MAX, |_| 1).0
     }
 }
 

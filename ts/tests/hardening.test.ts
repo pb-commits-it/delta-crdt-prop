@@ -298,7 +298,7 @@ test("a document grown to the local limit syncs to a fresh peer in chunks", asyn
     assert.ok(a.encode().byteLength > MAX_INPUT_BYTES, "full state must exceed one message");
     let rounds = 0;
     for (;;) {
-      const { delta, complete } = a.deltaSinceChunk(b.digest(), 5_000);
+      const { delta, complete } = a.deltaSinceChunk(b.digest(), 256 * 1024);
       assert.ok(delta.byteLength <= MAX_INPUT_BYTES);
       b.applyDelta(delta);
       rounds++;
@@ -312,6 +312,59 @@ test("a document grown to the local limit syncs to a fresh peer in chunks", asyn
   } finally {
     a.free();
     b.free();
+  }
+});
+
+test("near-cap values stay syncable; oversized local values are refused", async () => {
+  const rt = await loadRuntime();
+  const peerRt = await loadRuntime();
+  const s = rt.createAwOrSet();
+  const peer = peerRt.createAwOrSet();
+  try {
+    assert.throws(
+      () => s.insert(1n, "v".repeat(MAX_INPUT_BYTES)),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+    );
+    const big = "v".repeat(MAX_INPUT_BYTES - 64 * 1024);
+    const delta = s.insert(1n, big);
+    assert.ok(delta.byteLength <= MAX_INPUT_BYTES);
+    s.insert(1n, "w".repeat(MAX_INPUT_BYTES - 64 * 1024));
+    // Two near-cap values never share one chunk.
+    let rounds = 0;
+    for (;;) {
+      const { delta: d, complete } = s.deltaSinceChunk(peer.digest(), 0xffff_ffff);
+      assert.ok(d.byteLength <= MAX_INPUT_BYTES, `${d.byteLength}`);
+      peer.applyDelta(d);
+      rounds++;
+      if (complete) break;
+    }
+    assert.equal(rounds, 2);
+    assert.equal(peer.len(), 2);
+  } finally {
+    s.free();
+    peer.free();
+  }
+});
+
+test("a huge chunk request on a full document is bounded, never traps", async () => {
+  const rt = await loadRuntime();
+  const f = rt.createFugueText();
+  try {
+    for (let i = 0; i < 40; i++) {
+      try {
+        f.insertText(1n, f.len(), "x".repeat(20_000));
+      } catch {
+        break;
+      }
+    }
+    const empty = (await loadRuntime()).createFugueText().digest();
+    const { delta, complete } = f.deltaSinceChunk(empty, 0xffff_ffff);
+    assert.ok(delta.byteLength <= MAX_INPUT_BYTES);
+    assert.equal(complete, false);
+    assert.equal(rt.isDead, false);
+  } finally {
+    f.free();
   }
 });
 
