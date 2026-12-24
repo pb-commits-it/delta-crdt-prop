@@ -315,3 +315,53 @@ fn reparented_child_travels_with_the_prune_of_its_parent() {
     assert_eq!(b.to_text(), "y");
     assert_eq!(b, a);
 }
+
+/// Cleared-anchor markers for dots the peer already pruned must not be
+/// re-sent forever: bounded sync has to complete.
+#[test]
+fn markers_for_peer_pruned_dots_do_not_block_bounded_sync() {
+    use delta_crdt::{DeltaCrdt, JoinSemilattice};
+    // `x` (replica 1) and `z` (replica 2) are concurrent root inserts; `y`
+    // goes between them, anchored on the right neighbour.
+    let mut a = Fugue::<char>::new();
+    let dx = a.insert(1, 0, 'x').unwrap();
+    let mut other = Fugue::<char>::new();
+    let dz = other.insert(2, 0, 'z').unwrap();
+    a.join(&dz);
+    let dy = a.insert(1, 1, 'y').unwrap();
+    let mut b = Fugue::<char>::new();
+    for d in [&dx, &dz, &dy] {
+        b.join(d);
+    }
+    // A clears `y`'s dead anchor (it is the only right child of its parent).
+    let mut ta = StabilityTracker::new([1, 2]);
+    for r in [1, 2] {
+        ta.observe_local(r, a.context(), a.deleted_context());
+    }
+    let _ = a.compact_tombstones(&ta);
+    // B deletes and prunes `y`; A never hears of the delete.
+    let idx = b.to_vec().iter().position(|&c| c == 'y').unwrap();
+    let _ = b.delete(idx).unwrap();
+    let mut tb = StabilityTracker::new([1, 2]);
+    for r in [1, 2] {
+        tb.observe_local(r, b.context(), b.deleted_context());
+    }
+    let _ = b.compact_tombstones(&tb);
+    let marked = a.cleared_ro_context().clone();
+    assert!(!marked.is_empty(), "A holds a cleared-anchor marker");
+    assert!(
+        !marked.intersect(b.pruned_context()).is_empty(),
+        "B pruned that dot"
+    );
+    let mut rounds = 0;
+    loop {
+        let (delta, complete) = a.delta_since_bounded(&b.digest(), 1, |_| 1);
+        b.join(&Fugue::<char>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap());
+        rounds += 1;
+        if complete {
+            break;
+        }
+        assert!(rounds < 20, "bounded sync never completed");
+    }
+    let _ = a.delta_since(&b.digest());
+}

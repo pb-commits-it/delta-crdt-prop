@@ -917,8 +917,12 @@ impl<T: Ord + Clone> Fugue<T> {
             &mut used,
             &mut complete,
         );
+        // A peer drops cleared markers of dots it has pruned, so never send
+        // those (they would be re-sent forever).
         let delta_cleared_ro = take(
-            self.cleared_ro.difference(&peer.cleared_ro),
+            self.cleared_ro
+                .difference(&peer.cleared_ro)
+                .difference(&peer.pruned),
             &mut used,
             &mut complete,
         );
