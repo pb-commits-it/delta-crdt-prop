@@ -236,6 +236,33 @@ test("oversized and heap-exhausting inputs are refused, never trap", async () =>
   after.free();
 });
 
+test("growing one document until the heap budget engages never traps", async () => {
+  const rt = await loadRuntime();
+  const f = rt.createFugueText();
+  const chunk = "x".repeat(20_000);
+  let refused = false;
+  for (let i = 0; i < 40 && !refused; i++) {
+    try {
+      f.insertText(1n, f.len(), chunk);
+    } catch (err) {
+      assert.ok(
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+        `unexpected ${String(err)}`,
+      );
+      refused = true;
+    }
+    assert.equal(rt.isDead, false);
+  }
+  assert.ok(refused, "budget never engaged");
+  // Reads and frees still work, and the freed heap is usable again.
+  assert.ok(f.len() > 0);
+  f.free();
+  const g = rt.createFugueText();
+  g.insertText(1n, 0, chunk);
+  assert.equal(g.len(), 20_000);
+  g.free();
+});
+
 test("a trapped instance is reported dead instead of failing silently", async () => {
   const bytes = await readFile(WASM_PATH);
   const original = WebAssembly.instantiate;

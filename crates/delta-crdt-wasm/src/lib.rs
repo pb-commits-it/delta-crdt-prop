@@ -10,7 +10,7 @@
 //!   generation is exhausted is retired forever instead of wrapping around.
 //! - Resource limits: staged inputs are capped at [`MAX_WASM_INPUT_BYTES`] and
 //!   every state-touching call first checks that the heap has room for the
-//!   worst-case decode expansion of its input plus a copy of the live state
+//!   worst-case decode expansion of its input plus two copies of the live state
 //!   (returning `ERR_RESOURCE_LIMIT` instead of trapping on allocation failure).
 //! - A trap (for example an allocation failure that slipped past the limits)
 //!   leaves the instance poisoned: every later call returns
@@ -383,11 +383,13 @@ fn unpack_handle(handle: u32) -> Result<(u32, usize), i32> {
 }
 
 /// Returns `true` when the heap can absorb `input_len` bytes of worst-case
-/// decode expansion plus one more copy of everything currently live.
+/// decode expansion plus two more copies of everything currently live: a
+/// growing `Vec` briefly holds its old and its doubled buffer, and a full
+/// merge or rebuild allocates scratch about the size of the state.
 fn within_budget(input_len: usize) -> bool {
     let in_use = heap_in_use();
     in_use
-        .saturating_mul(2)
+        .saturating_mul(3)
         .saturating_add(input_len.saturating_mul(DECODE_EXPANSION))
         <= alloc_limit()
 }

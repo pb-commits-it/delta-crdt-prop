@@ -899,9 +899,9 @@ impl<T: Ord + Clone> Fugue<T> {
         // The run's dots are consecutive sequence numbers of one replica, so
         // they are contiguous in key order: one splice on every target.
         self.nodes.insert_run(raw_nodes[1..].to_vec());
-        let tail = self.visible.split_off(index + 1);
+        let len = run.len();
         self.visible.extend(run);
-        self.visible.extend(tail);
+        self.visible[index + 1..].rotate_right(len);
         self.cache.hint = index + values.len() - 1;
         let ctx = CausalContext::from_sorted_dots(
             &raw_nodes.iter().map(|(d, _)| *d).collect::<Vec<Dot>>(),

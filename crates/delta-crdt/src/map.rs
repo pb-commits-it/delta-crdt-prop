@@ -174,9 +174,10 @@ impl<K: Ord, V> OrderedMap<K, V> {
         if let (Some(first), Some(last)) = (run.first(), run.last()) {
             let at = self.inner.partition_point(|(k, _)| k < &first.0);
             if self.inner.get(at).is_none_or(|(k, _)| k > &last.0) {
-                let tail = self.inner.split_off(at);
+                // Append, then rotate into place: no temporary tail copy.
+                let len = run.len();
                 self.inner.extend(run);
-                self.inner.extend(tail);
+                self.inner[at..].rotate_right(len);
                 return;
             }
         }
