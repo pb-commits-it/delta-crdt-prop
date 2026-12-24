@@ -1088,6 +1088,9 @@ impl<T: Ord + Clone> Fugue<T> {
         }
         let gc_pruned = CausalContext::from_dot_set(pruned);
         self.nodes.retain(|d, _| !gc_pruned.contains(*d));
+        // Hand freed tombstone memory back (matters for the capped WASM heap).
+        self.nodes.shrink_to_fit();
+        self.visible.shrink_to_fit();
         self.pruned = self.pruned.union(&gc_pruned);
         let gc_cleared_ro = CausalContext::from_dot_set(cleared).difference(&gc_pruned);
         self.cleared_ro = self

@@ -254,8 +254,21 @@ test("growing one document until the heap budget engages never traps", async () 
     assert.equal(rt.isDead, false);
   }
   assert.ok(refused, "budget never engaged");
-  // Reads and frees still work, and the freed heap is usable again.
-  assert.ok(f.len() > 0);
+  // The refused document stays readable, exportable and editable down.
+  const n = f.len();
+  assert.equal(f.toText().length, n);
+  assert.ok(f.encode().byteLength > 0);
+  assert.ok(f.digest().byteLength > 0);
+  for (let i = n - 1; i >= 0; i--) f.deleteAt(i);
+  assert.equal(f.len(), 0);
+  // GC reclaims the tombstones and the document can grow again.
+  const t = rt.createStabilityTracker([1n]);
+  assert.equal(t.observe(1n, f.stabilityReport(1n)), true);
+  f.compactTombstones(t);
+  assert.equal(f.nodeCount(), 0);
+  f.insertText(1n, 0, chunk);
+  assert.equal(f.len(), 20_000);
+  t.free();
   f.free();
   const g = rt.createFugueText();
   g.insertText(1n, 0, chunk);

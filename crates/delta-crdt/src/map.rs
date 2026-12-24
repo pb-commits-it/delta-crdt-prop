@@ -165,6 +165,12 @@ impl<K: Ord, V> OrderedMap<K, V> {
         }
     }
 
+    /// Releases unused capacity (a no-op for the native `BTreeMap`).
+    pub fn shrink_to_fit(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.inner.shrink_to_fit();
+    }
+
     /// Inserts a strictly ascending run of new keys. When the whole run falls
     /// between two neighbouring existing keys (as a fresh run of one
     /// replica's dots does), the `wasm32` sorted `Vec` takes it in a single

@@ -10,7 +10,8 @@
 //!   generation is exhausted is retired forever instead of wrapping around.
 //! - Resource limits: staged inputs are capped at [`MAX_WASM_INPUT_BYTES`] and
 //!   every state-touching call first checks that the heap has room for the
-//!   worst-case decode expansion of its input plus two copies of the live state
+//!   worst-case decode expansion of its input plus scratch proportional to
+//!   the live state (`3x` for growing calls, `1.5x` for reads and deletions)
 //!   (returning `ERR_RESOURCE_LIMIT` instead of trapping on allocation failure).
 //! - A trap (for example an allocation failure that slipped past the limits)
 //!   leaves the instance poisoned: every later call returns
@@ -383,15 +384,47 @@ fn unpack_handle(handle: u32) -> Result<(u32, usize), i32> {
 }
 
 /// Returns `true` when the heap can absorb `input_len` bytes of worst-case
-/// decode expansion plus two more copies of everything currently live: a
-/// growing `Vec` briefly holds its old and its doubled buffer, and a full
-/// merge or rebuild allocates scratch about the size of the state.
-fn within_budget(input_len: usize) -> bool {
+/// decode expansion plus `live_halves / 2` times everything currently live.
+///
+/// Growing calls use `3x` the live heap (a growing `Vec` briefly holds its
+/// old and doubled buffers, and merges / rebuilds allocate state-sized
+/// scratch). Reads, exports and shrinking edits use `1.5x`, so a document
+/// that reached the growth limit can still be read, exported, edited down
+/// and freed: growth stops at about a third of the heap, and the largest
+/// state a single permitted growing call can leave behind (about 35 MiB)
+/// still passes the `1.5x` check.
+fn within_budget(input_len: usize, live_halves: usize) -> bool {
     let in_use = heap_in_use();
-    in_use
-        .saturating_mul(3)
+    (in_use / 2)
+        .saturating_mul(live_halves)
         .saturating_add(input_len.saturating_mul(DECODE_EXPANSION))
         <= alloc_limit()
+}
+
+/// Live-heap multiplier (in halves) required by `op`; `0` means exempt.
+const fn op_live_halves(op: u32) -> usize {
+    match op {
+        OP_FREE | OP_LEN | OP_TOMBSTONE_COUNT | OP_FUGUE_NODE_COUNT => 0,
+        OP_CREATE
+        | OP_ENCODE
+        | OP_DIGEST
+        | OP_AWORSET_REMOVE
+        | OP_AWORSET_CONTAINS
+        | OP_AWORSET_ELEMENTS
+        | OP_MVREG_CLEAR
+        | OP_MVREG_VALUES
+        | OP_LWWMAP_REMOVE
+        | OP_LWWMAP_GET
+        | OP_LWWMAP_ENTRIES
+        | OP_FUGUE_DELETE
+        | OP_FUGUE_TO_TEXT
+        | OP_FUGUE_STABILITY_REPORT
+        | OP_STABILITY_CREATE
+        | OP_STABILITY_OBSERVE => 3,
+        // GC needs about half the state as scratch and then shrinks it.
+        OP_FUGUE_COMPACT_TOMBSTONES => 4,
+        _ => 6,
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -834,11 +867,8 @@ pub extern "C" fn crdt_call(
     val1: u64,
 ) -> i32 {
     state_lock::with_runtime_i32(|rt| {
-        let exempt = matches!(
-            op,
-            OP_FREE | OP_LEN | OP_TOMBSTONE_COUNT | OP_FUGUE_NODE_COUNT
-        );
-        let code = if exempt || within_budget(rt.input_buf.len()) {
+        let halves = op_live_halves(op);
+        let code = if halves == 0 || within_budget(rt.input_buf.len(), halves) {
             dispatch_call(rt, op, handle, arg0, arg1, val0, val1)
         } else {
             ERR_RESOURCE_LIMIT

@@ -449,37 +449,25 @@ impl CausalContext {
     /// Returns `true` iff the interval set for `replica` in `other` is a subset
     /// of the interval set for `replica` in `self`.
     pub fn contains_replica_subset(&self, replica: ReplicaId, other: &Self) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let mut ranges = Vec::new();
-            for &(r, lo, hi) in &other.ranges {
-                if r == replica {
-                    ranges.push((r, lo, hi));
-                }
-            }
-            Self { ranges }.is_subset_of(self)
+        // `O(log intervals + intervals of replica)` on every target.
+        let (o_start, o_end) = other.replica_bounds(replica);
+        if o_start == o_end {
+            return true;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let (o_start, o_end) = other.replica_bounds(replica);
-            if o_start == o_end {
-                return true;
+        let (s_start, s_end) = self.replica_bounds(replica);
+        if s_start == s_end {
+            return false;
+        }
+        let mut si = s_start;
+        for &(_, o0, o1) in &other.ranges[o_start..o_end] {
+            while si < s_end && self.ranges[si].2 < o0 {
+                si += 1;
             }
-            let (s_start, s_end) = self.replica_bounds(replica);
-            if s_start == s_end {
+            if si >= s_end || self.ranges[si].1 > o0 || self.ranges[si].2 < o1 {
                 return false;
             }
-            let mut si = s_start;
-            for &(_, o0, o1) in &other.ranges[o_start..o_end] {
-                while si < s_end && self.ranges[si].2 < o0 {
-                    si += 1;
-                }
-                if si >= s_end || self.ranges[si].1 > o0 || self.ranges[si].2 < o1 {
-                    return false;
-                }
-            }
-            true
         }
+        true
     }
     /// Decodes two consecutive [`CausalContext`] bodies.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
