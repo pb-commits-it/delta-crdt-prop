@@ -115,11 +115,17 @@ pub struct FugueDigest {
 impl WireEncode for FugueDigest {
     const WIRE_TAG: WireTag = WireTag::FugueDigest;
 
+    /// `orphans` is an optional trailing field, written only when non-empty,
+    /// so a digest without stranded nodes is byte-identical to the original
+    /// four-context format (readable by older peers).
     fn encode_body(&self, w: &mut WireWriter) -> Result<(), WireError> {
         self.ctx.encode_body(w)?;
         self.deleted.encode_body(w)?;
         self.pruned.encode_body(w)?;
         self.cleared_ro.encode_body(w)?;
+        if self.orphans.is_empty() {
+            return Ok(());
+        }
         self.orphans.encode_body(w)
     }
 }
@@ -143,10 +149,17 @@ impl WireDecode for FugueDigest {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         let [ctx, deleted, pruned, cleared_ro] = decode_fugue_contexts(r)?;
-        let orphans = CausalContext::decode_body(r)?;
-        if !orphans.is_subset_of(&ctx) || !orphans.is_disjoint(&pruned) {
-            return Err(WireError::InvalidData);
-        }
+        // Optional trailing field; an explicitly encoded empty set is not
+        // canonical.
+        let orphans = if r.remaining() == 0 {
+            CausalContext::new()
+        } else {
+            let orphans = CausalContext::decode_body(r)?;
+            if orphans.is_empty() || !orphans.is_subset_of(&ctx) || !orphans.is_disjoint(&pruned) {
+                return Err(WireError::InvalidData);
+            }
+            orphans
+        };
         Ok(Self {
             ctx,
             deleted,

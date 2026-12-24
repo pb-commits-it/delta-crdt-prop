@@ -14,7 +14,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
-#[cfg(not(target_arch = "wasm32"))]
 use core::num::NonZeroU64;
 
 use crate::JoinSemilattice;
@@ -182,15 +181,8 @@ impl CausalContext {
     /// Returns `true` if `dot` was not previously present.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn insert_dot(&mut self, dot: Dot) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        {
-            if self.contains(dot) {
-                return false;
-            }
-            *self = self.union(&Self::from_dot(dot));
-            true
-        }
-        #[cfg(not(target_arch = "wasm32"))]
+        // In place on every target: `O(log intervals)` plus at most one
+        // vector shift (never a full copy per dot).
         {
             let replica = dot.replica();
             let seq = dot.seq();
@@ -257,17 +249,7 @@ impl CausalContext {
     /// never saturating or wrapping.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn next_dot(&mut self, replica: ReplicaId) -> Result<Dot, ContextError> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let next = self
-                .max_seq(replica)
-                .checked_add(1)
-                .ok_or(ContextError::SequenceOverflow(replica))?;
-            let dot = Dot::new(replica, next).ok_or(ContextError::SequenceOverflow(replica))?;
-            self.insert_dot(dot);
-            Ok(dot)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
+        // Extends the replica's last interval in place (`O(log intervals)`).
         {
             let (start, end) = self.replica_bounds(replica);
             if start == end {

@@ -713,22 +713,7 @@ fn dispatch_fugue(
             fugue.join(&delta);
             return OK;
         }
-        OP_DIGEST => {
-            return store_encoded(
-                result_buf,
-                encode_contexts(
-                    WireTag::FugueDigest,
-                    None,
-                    &[
-                        fugue.context(),
-                        fugue.deleted_context(),
-                        fugue.pruned_context(),
-                        fugue.cleared_ro_context(),
-                        &fugue.orphan_context(),
-                    ],
-                ),
-            );
-        }
+        OP_DIGEST => return store_encoded(result_buf, fugue.digest().encode_to_vec()),
         OP_DELTA_SINCE => {
             let Ok(input) = slice_input(input_buf, arg0) else {
                 return ERR_INVALID_INPUT;

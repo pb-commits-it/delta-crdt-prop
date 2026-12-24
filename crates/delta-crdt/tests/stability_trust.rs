@@ -153,3 +153,32 @@ fn stranded_child_is_repaired_even_if_its_cleared_marker_arrived_first() {
         assert_eq!(d.encode_to_vec().unwrap(), docs[0].encode_to_vec().unwrap());
     }
 }
+
+/// `FugueDigest.orphans` is an optional trailing field: digests without
+/// stranded nodes keep the original four-context bytes, four-context digests
+/// still decode, and an explicitly empty fifth context is rejected.
+#[test]
+fn fugue_digest_orphans_field_is_backward_compatible() {
+    use delta_crdt::{CausalContext, FugueDigest, WireTag, WireWriter};
+    let mut doc = Fugue::<char>::new();
+    let _ = doc.insert(1, 0, 'a').unwrap();
+    let digest = doc.digest();
+    assert!(digest.orphans.is_empty());
+    let mut legacy = WireWriter::begin(WireTag::FugueDigest).unwrap();
+    for ctx in [
+        &digest.ctx,
+        &digest.deleted,
+        &digest.pruned,
+        &digest.cleared_ro,
+    ] {
+        ctx.encode_body(&mut legacy).unwrap();
+    }
+    let legacy = legacy.into_bytes();
+    assert_eq!(digest.encode_to_vec().unwrap(), legacy);
+    assert_eq!(FugueDigest::decode_from_slice(&legacy).unwrap(), digest);
+    let mut padded = legacy.clone();
+    let mut w = WireWriter::new();
+    CausalContext::new().encode_body(&mut w).unwrap();
+    padded.extend_from_slice(&w.into_bytes());
+    assert!(FugueDigest::decode_from_slice(&padded).is_err());
+}

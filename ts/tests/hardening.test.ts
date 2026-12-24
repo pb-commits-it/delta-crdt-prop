@@ -325,6 +325,30 @@ test("pasting below many higher-ID nodes splices once (no per-character memmove)
   }
 });
 
+test("local edits stay linear when the writer's own context is fragmented", async () => {
+  const rt = await loadRuntime();
+  const f = rt.createFugueText();
+  try {
+    // Replica 1's own dots arrive as 60k separate intervals (seq 2, 4, ...).
+    const nodes: RawNode[] = [];
+    for (let i = 1; i <= 60_000; i++) {
+      nodes.push({ dot: [1, 2 * i], parent: null, right: true, ro: null });
+    }
+    const msg = fugueMessage(nodes);
+    assert.ok(msg.byteLength < MAX_INPUT_BYTES);
+    f.applyDelta(msg);
+    timed("20k-char paste with a fragmented own context", () => {
+      f.insertText(1n, 0, "y".repeat(20_000));
+    });
+    timed("2k single inserts with a fragmented own context", () => {
+      for (let i = 0; i < 2_000; i++) f.insertChar(1n, i, "z");
+    });
+    assert.equal(f.len(), 82_000);
+  } finally {
+    f.free();
+  }
+});
+
 test("lone-surrogate keys are rejected instead of colliding with U+FFFD", async () => {
   const rt = await loadRuntime();
   const s = rt.createAwOrSet();
