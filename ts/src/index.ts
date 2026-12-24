@@ -409,6 +409,11 @@ abstract class BaseCrdtHandle {
   }
 }
 
+/**
+ * Local edits return their delta directly. If an edit retires very many
+ * concurrent dots, that delta can exceed {@link MAX_INPUT_BYTES}; peers will
+ * refuse it, so ship such a change with `deltaSinceChunk` instead.
+ */
 export class AwOrSetHandle extends BaseCrdtHandle {
   insert(replica: bigint, element: string): Uint8Array {
     const rep = assertU64(replica, "replica");

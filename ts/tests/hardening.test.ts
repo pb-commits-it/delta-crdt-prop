@@ -455,6 +455,42 @@ test("chunks with wide dot encodings still fit the input cap", async () => {
   }
 });
 
+test("an edit retiring many concurrent dots ships via chunked sync", async () => {
+  const rt = await loadRuntime();
+  const peerRt = await loadRuntime();
+  const a = rt.createAwOrSet();
+  const b = peerRt.createAwOrSet();
+  try {
+    // 122.5k concurrent dots (40-bit replica IDs) for one element, delivered
+    // in individually valid messages.
+    const base = 2 ** 40;
+    for (let part = 0; part < 7; part++) {
+      const reps = Array.from({ length: 17_500 }, (_, i) => base + part * 17_500 + i);
+      const w = new Wire(0x02).ctxSingles(reps).uleb(1).uleb(1).u8(0x61).uleb(reps.length);
+      for (const r of reps) w.dot(r, 1);
+      const msg = w.done();
+      assert.ok(msg.byteLength <= MAX_INPUT_BYTES, `${msg.byteLength}`);
+      a.applyDelta(msg);
+      b.applyDelta(msg);
+    }
+    const delta = a.insert(7n, "a");
+    assert.ok(delta.byteLength > MAX_INPUT_BYTES, "local delta too large to ship directly");
+    let rounds = 0;
+    for (;;) {
+      const { delta: d, complete } = a.deltaSinceChunk(b.digest(), 128 * 1024);
+      assert.ok(d.byteLength <= MAX_INPUT_BYTES);
+      b.applyDelta(d);
+      rounds++;
+      if (complete) break;
+      assert.ok(rounds < 100);
+    }
+    assert.deepEqual(b.encode(), a.encode());
+  } finally {
+    a.free();
+    b.free();
+  }
+});
+
 test("a trapped instance is reported dead instead of failing silently", async () => {
   const bytes = await readFile(WASM_PATH);
   const original = WebAssembly.instantiate;
