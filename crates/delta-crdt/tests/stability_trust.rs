@@ -284,3 +284,34 @@ fn unseen_child_of_a_peer_pruned_parent_arrives_attached() {
         assert_eq!(d.encode_to_vec().unwrap(), docs[0].encode_to_vec().unwrap());
     }
 }
+
+/// A peer that holds a child but never received its parent must get the
+/// re-parented child in the same sync that announces the parent's pruning.
+#[test]
+fn reparented_child_travels_with_the_prune_of_its_parent() {
+    use delta_crdt::JoinSemilattice;
+    let mut a = Fugue::<char>::new();
+    let _ = a.insert(1, 0, 'x').unwrap();
+    let dy = a.insert(1, 1, 'y').unwrap();
+    let _ = a.delete(0).unwrap();
+    // B (a reader outside the GC membership) only ever received `y`.
+    let mut b = Fugue::<char>::new();
+    b.join(&dy);
+    assert_eq!(b.to_text(), "");
+    let mut tracker = StabilityTracker::new([1]);
+    tracker.observe_local(1, a.context(), a.deleted_context());
+    assert!(!a.compact_tombstones(&tracker).is_bottom());
+    assert_eq!(a.tombstone_count(), 0, "x was collapsed away");
+    let mut rounds = 0;
+    loop {
+        let (delta, complete) = a.delta_since_bounded(&b.digest(), usize::MAX, |_| 1);
+        b.join(&Fugue::<char>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap());
+        rounds += 1;
+        if complete {
+            break;
+        }
+        assert!(rounds < 10);
+    }
+    assert_eq!(b.to_text(), "y");
+    assert_eq!(b, a);
+}

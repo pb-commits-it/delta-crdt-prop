@@ -927,12 +927,17 @@ impl<T: Ord + Clone> Fugue<T> {
         // Memoized walk past the peer's pruned ancestors, built on first use.
         let mut resolver: Option<PrunedResolver> = None;
         for (&dot, node) in &self.nodes {
-            // Unseen nodes and nodes the peer reports stranded. Whenever the
+            // Unseen nodes and nodes the peer reports stranded (or whose
+            // re-parenting this chunk announces). Whenever the
             // node's parent or `right_origin` is pruned at the peer, send a
             // copy re-attached past those ancestors (a stranded node without
             // such a copy is skipped, so sync always progresses).
+            // Also re-send nodes whose re-parenting / cleared anchor travels in
+            // this chunk: a peer holding the old edge may lack the pruned
+            // ancestor and could not apply the re-parenting itself.
             let unseen = !peer.ctx.contains(dot);
-            let repair = peer.orphans.contains(dot) && !self.is_stranded(node);
+            let repair = (peer.orphans.contains(dot) || delta_cleared_ro.contains(dot))
+                && !self.is_stranded(node);
             if !unseen && !repair {
                 continue;
             }
