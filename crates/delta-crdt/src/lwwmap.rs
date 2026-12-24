@@ -291,13 +291,16 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
                 break;
             }
         }
-        let mut delta_ctx = crate::compute_causal_delta_ctx(&self.ctx, &my_live, peer);
-        if !complete {
-            let excluded = my_live
-                .difference(&peer.ctx)
-                .difference(&CausalContext::from_dot_set(included));
-            delta_ctx = delta_ctx.difference(&excluded);
-        }
+        // The chunk's context: its own live dots, plus as many removal facts
+        // (dots no longer live here) as the rest of the budget allows. Live
+        // dots left out are never in the context, so the peer cannot mistake
+        // them for removals.
+        let full_ctx = crate::compute_causal_delta_ctx(&self.ctx, &my_live, peer);
+        let removals = full_ctx.difference(&my_live);
+        let allowance = budget.saturating_sub(used) / CausalContext::MAX_INTERVAL_WIRE_BYTES;
+        let (removals, all_removals) = removals.take_intervals(allowance.max(1));
+        complete &= all_removals;
+        let delta_ctx = CausalContext::from_dot_set(included).union(&removals);
         let delta = Self {
             entries: OrderedMap::from_sorted_unique(raw_entries),
             ctx: delta_ctx,

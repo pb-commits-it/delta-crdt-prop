@@ -863,11 +863,39 @@ impl<T: Ord + Clone> Fugue<T> {
         budget: usize,
         weight: impl Fn(&FugueNode<T>) -> usize,
     ) -> (Self, bool) {
-        let delta_cleared_ro = self.cleared_ro.difference(&peer.cleared_ro);
-        let mut raw_nodes = Vec::new();
-        let mut sent = Vec::new();
+        // Context differences first, each capped to its share of the budget
+        // (interval subsets stay valid: deletions, prunes and cleared
+        // anchors are independent facts). Nodes get the rest.
         let mut complete = true;
         let mut used = 0usize;
+        let take = |ctx: CausalContext, used: &mut usize, complete: &mut bool| {
+            let allowance =
+                (budget / 2).saturating_sub(*used) / CausalContext::MAX_INTERVAL_WIRE_BYTES;
+            let (part, whole) = ctx.take_intervals(allowance.max(1));
+            *complete &= whole;
+            *used = used.saturating_add(
+                part.interval_count()
+                    .saturating_mul(CausalContext::MAX_INTERVAL_WIRE_BYTES),
+            );
+            part
+        };
+        let delta_pruned = take(
+            self.pruned.difference(&peer.pruned),
+            &mut used,
+            &mut complete,
+        );
+        let deleted_part = take(
+            self.deleted.difference(&peer.deleted),
+            &mut used,
+            &mut complete,
+        );
+        let delta_cleared_ro = take(
+            self.cleared_ro.difference(&peer.cleared_ro),
+            &mut used,
+            &mut complete,
+        );
+        let mut raw_nodes = Vec::new();
+        let mut sent = Vec::new();
         for (&dot, node) in &self.nodes {
             // Unseen nodes, plus nodes the peer reports stranded when the
             // local copy can re-attach them.
@@ -885,15 +913,11 @@ impl<T: Ord + Clone> Fugue<T> {
             raw_nodes.push((dot, node.clone()));
             sent.push(dot);
         }
-        let delta_pruned = self.pruned.difference(&peer.pruned);
         // `ctx \ peer.ctx` is exactly the unseen nodes plus unseen pruned dots.
         let delta_ctx = CausalContext::from_sorted_dots(&sent)
             .unwrap_or_default()
             .union(&delta_pruned);
-        let delta_deleted = self
-            .deleted
-            .difference(&peer.deleted)
-            .union(&self.deleted.intersect(&delta_ctx));
+        let delta_deleted = deleted_part.union(&self.deleted.intersect(&delta_ctx));
         let delta = Self::from_raw_parts(
             raw_nodes,
             delta_ctx,

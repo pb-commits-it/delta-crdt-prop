@@ -132,6 +132,20 @@ impl CausalContext {
         Some(total)
     }
 
+    /// Upper bound on the encoded size of one interval (replica, `lo`, `hi`
+    /// as LEB128 plus a count byte), used to budget bounded deltas.
+    pub const MAX_INTERVAL_WIRE_BYTES: usize = 32;
+
+    /// Splits off at most `max_intervals` leading intervals as a subset
+    /// (still canonical), returning `(subset, everything_taken)`.
+    pub fn take_intervals(&self, max_intervals: usize) -> (Self, bool) {
+        if self.ranges.len() <= max_intervals {
+            return (self.clone(), true);
+        }
+        let ranges = self.ranges[..max_intervals].to_vec();
+        (Self { ranges }, false)
+    }
+
     /// Returns all canonical `(replica, lo, hi)` intervals in ascending order.
     pub fn ranges(&self) -> &[(ReplicaId, u64, u64)] {
         &self.ranges

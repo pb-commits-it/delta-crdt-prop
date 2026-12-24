@@ -459,3 +459,71 @@ fn bounded_delta_chunks_converge_like_one_delta() {
         assert_eq!(mb, want_map, "trial {trial}: chunked LwwMap sync diverged");
     }
 }
+
+/// Byte-bounded chunks stay within budget even when the context differences
+/// are heavily fragmented, and still converge.
+#[test]
+fn byte_bounded_chunks_cap_fragmented_contexts() {
+    use delta_crdt::{DeltaCrdt, JoinSemilattice, LwwMap};
+    let budget = 16 * 1024;
+    // 30k scattered deletions of nodes the peer has never seen, plus text.
+    let mut a = Fugue::<char>::new();
+    let _ = a.insert_slice(1, 0, &vec!['t'; 5_000]).unwrap();
+    let mut w = WireWriter::begin(WireTag::Fugue).unwrap();
+    let scattered =
+        CausalContext::from_dots((1..=30_000).map(|i| Dot::new(7, 2 * i).unwrap()).collect())
+            .unwrap();
+    for ctx in [
+        &CausalContext::new(),
+        &scattered,
+        &CausalContext::new(),
+        &CausalContext::new(),
+    ] {
+        ctx.encode_body(&mut w).unwrap();
+    }
+    w.write_usize(0).unwrap();
+    a.join(&Fugue::<char>::decode_from_slice(&w.into_bytes()).unwrap());
+    let mut b = Fugue::<char>::new();
+    let mut rounds = 0;
+    loop {
+        let (delta, complete) = a.delta_since_bounded(&b.digest(), budget, |_| 48);
+        let bytes = delta.encode_to_vec().unwrap();
+        assert!(
+            bytes.len() <= budget + 1024,
+            "chunk of {} bytes",
+            bytes.len()
+        );
+        b.join(&Fugue::<char>::decode_from_slice(&bytes).unwrap());
+        rounds += 1;
+        if complete {
+            break;
+        }
+        assert!(rounds < 10_000);
+    }
+    assert!(rounds > 2);
+    assert_eq!(b, a);
+    // LwwMap whose removals are fragmented across 20k replicas.
+    let mut m = LwwMap::<u8, u8>::new();
+    for r in 1..=20_000u64 {
+        let _ = m.put(r, (r % 200) as u8, 1, r).unwrap();
+    }
+    let mut peer = LwwMap::<u8, u8>::new();
+    let mut rounds = 0;
+    loop {
+        let (delta, complete) = m.delta_since_bounded(&peer.digest(), budget, |_, _| 24);
+        let bytes = delta.encode_to_vec().unwrap();
+        assert!(
+            bytes.len() <= budget + 1024,
+            "map chunk of {} bytes",
+            bytes.len()
+        );
+        peer.join(&LwwMap::<u8, u8>::decode_from_slice(&bytes).unwrap());
+        rounds += 1;
+        if complete {
+            break;
+        }
+        assert!(rounds < 10_000);
+    }
+    assert!(rounds > 2);
+    assert_eq!(peer, m);
+}
