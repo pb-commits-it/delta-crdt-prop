@@ -309,6 +309,22 @@ test("insertText is atomic, linear, and matches per-character inserts", async ()
   }
 });
 
+test("pasting below many higher-ID nodes splices once (no per-character memmove)", async () => {
+  const rt = await loadRuntime();
+  const f = rt.createFugueText();
+  try {
+    // Existing text from a high replica ID; the paste comes from a lower ID,
+    // so the new dots sort before every existing node.
+    f.insertText(9n, 0, "h".repeat(40_000));
+    timed("40k-char low-ID paste into 40k-char doc", () => {
+      f.insertText(1n, 20_000, "l".repeat(40_000));
+    });
+    assert.equal(f.len(), 80_000);
+  } finally {
+    f.free();
+  }
+});
+
 test("lone-surrogate keys are rejected instead of colliding with U+FFFD", async () => {
   const rt = await loadRuntime();
   const s = rt.createAwOrSet();

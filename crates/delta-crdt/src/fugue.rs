@@ -106,6 +106,10 @@ pub struct FugueDigest {
     pub pruned: CausalContext,
     /// Nodes whose `right_origin` has been canonically cleared to `None`.
     pub cleared_ro: CausalContext,
+    /// Held nodes stranded by GC: their parent or `right_origin` is already
+    /// pruned locally, so no later delivery can attach them. A peer that still
+    /// holds such a node with a resolvable edge re-sends it in `delta_since`.
+    pub orphans: CausalContext,
 }
 
 impl WireEncode for FugueDigest {
@@ -115,19 +119,32 @@ impl WireEncode for FugueDigest {
         self.ctx.encode_body(w)?;
         self.deleted.encode_body(w)?;
         self.pruned.encode_body(w)?;
-        self.cleared_ro.encode_body(w)
+        self.cleared_ro.encode_body(w)?;
+        self.orphans.encode_body(w)
     }
+}
+
+/// Decodes and validates the four leading contexts shared by `Fugue` states
+/// and digests (`pruned ⊆ ctx ∩ deleted`, `cleared_ro ∩ pruned = ∅`).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn decode_fugue_contexts(r: &mut WireReader<'_>) -> Result<[CausalContext; 4], WireError> {
+    let (ctx, deleted) = CausalContext::decode_pair(r)?;
+    let (pruned, cleared_ro) = CausalContext::decode_pair(r)?;
+    if !pruned.is_subset_of(&ctx)
+        || !pruned.is_subset_of(&deleted)
+        || !cleared_ro.intersect(&pruned).is_empty()
+    {
+        return Err(WireError::InvalidData);
+    }
+    Ok([ctx, deleted, pruned, cleared_ro])
 }
 
 impl WireDecode for FugueDigest {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let (ctx, deleted) = CausalContext::decode_pair(r)?;
-        let (pruned, cleared_ro) = CausalContext::decode_pair(r)?;
-        if !pruned.is_subset_of(&ctx)
-            || !pruned.is_subset_of(&deleted)
-            || !cleared_ro.intersect(&pruned).is_empty()
-        {
+        let [ctx, deleted, pruned, cleared_ro] = decode_fugue_contexts(r)?;
+        let orphans = CausalContext::decode_body(r)?;
+        if !orphans.is_subset_of(&ctx) || !orphans.is_disjoint(&pruned) {
             return Err(WireError::InvalidData);
         }
         Ok(Self {
@@ -135,6 +152,7 @@ impl WireDecode for FugueDigest {
             deleted,
             pruned,
             cleared_ro,
+            orphans,
         })
     }
 }
@@ -460,6 +478,24 @@ impl<T> Fugue<T> {
     /// Returns a reference to the context of nodes with cleared `right_origin`.
     pub fn cleared_ro_context(&self) -> &CausalContext {
         &self.cleared_ro
+    }
+
+    /// Returns the held nodes stranded by GC: their parent or `right_origin`
+    /// is pruned here, so they can only be re-attached by a peer's copy.
+    pub fn orphan_context(&self) -> CausalContext {
+        let stranded: Vec<Dot> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| self.is_stranded(n))
+            .map(|(d, _)| *d)
+            .collect();
+        CausalContext::from_sorted_dots(&stranded).unwrap_or_default()
+    }
+
+    fn is_stranded(&self, node: &FugueNode<T>) -> bool {
+        node.parent.is_some_and(|p| self.pruned.contains(p))
+            || (node.side == Side::Right
+                && node.right_origin.is_some_and(|r| self.pruned.contains(r)))
     }
 
     /// Produces a [`StabilityReport`] for decentralized tombstone GC gossip.
@@ -842,14 +878,17 @@ impl<T: Ord + Clone> Fugue<T> {
                 right_origin: right_anchor,
                 value: Some(value.clone()),
             };
-            self.nodes.insert(dot, node.clone());
             self.cache.occupy(Some(prev), Side::Right);
             raw_nodes.push((dot, node));
             run.push(dot);
             prev = dot;
         }
-        let at = index + 1;
-        self.visible.splice(at..at, run);
+        // The run's dots are consecutive sequence numbers of one replica, so
+        // they are contiguous in key order: one splice on every target.
+        self.nodes.insert_run(raw_nodes[1..].to_vec());
+        let tail = self.visible.split_off(index + 1);
+        self.visible.extend(run);
+        self.visible.extend(tail);
         self.cache.hint = index + values.len() - 1;
         let ctx = CausalContext::from_sorted_dots(
             &raw_nodes.iter().map(|(d, _)| *d).collect::<Vec<Dot>>(),
@@ -1209,10 +1248,16 @@ impl<T: Ord + Clone> Fugue<T> {
             let (p_b, s_b, moved_b) =
                 resolver.resolve(other_node.parent, other_node.side, all_pruned);
             let (fp, fs) = choose_parent_edge((p_a, s_a), (p_b, s_b), all_pruned);
-            let ro = if primary.right_origin == other_node.right_origin {
-                primary.right_origin
-            } else {
-                primary.right_origin.min(other_node.right_origin)
+            // Prefer an anchor that still exists over a pruned one; otherwise
+            // take the smaller, so the choice is symmetric.
+            let pruned_ro = |ro: Option<Dot>| ro.is_some_and(|r| all_pruned.contains(r));
+            let ro = match (
+                pruned_ro(primary.right_origin),
+                pruned_ro(other_node.right_origin),
+            ) {
+                (true, false) => other_node.right_origin,
+                (false, true) => primary.right_origin,
+                _ => primary.right_origin.min(other_node.right_origin),
             };
             let val = if other_node.value > primary.value {
                 &other_node.value
@@ -1448,15 +1493,16 @@ impl<T: Ord + Clone> DeltaCrdt for Fugue<T> {
             deleted: self.deleted.clone(),
             pruned: self.pruned.clone(),
             cleared_ro: self.cleared_ro.clone(),
+            orphans: self.orphan_context(),
         }
     }
 
     /// Besides unseen nodes and context differences, the delta re-sends every
-    /// local node whose `right_origin` was cleared or whose parent was
-    /// re-parented (`cleared_ro`) that the peer has not yet recorded as such.
-    /// A peer that pruned a parent before receiving its child (for example
-    /// after a forged or lying stability report) holds that child as an
-    /// orphan forever; the re-sent structure lets its join re-attach it.
+    /// node the peer reports as stranded (`peer.orphans`) whenever the local
+    /// copy is not stranded itself. A peer that pruned a parent before
+    /// receiving its child (for example after a lying stability report) can
+    /// never attach that child on its own; the re-sent structure, merged with
+    /// its copy, re-attaches it.
     fn delta_since(&self, peer: &Self::Digest) -> Self {
         let delta_cleared_ro = self.cleared_ro.difference(&peer.cleared_ro);
         let mut raw_nodes = Vec::new();
@@ -1464,7 +1510,7 @@ impl<T: Ord + Clone> DeltaCrdt for Fugue<T> {
         for (&dot, node) in &self.nodes {
             if !peer.ctx.contains(dot) {
                 raw_nodes.push((dot, node.clone()));
-            } else if delta_cleared_ro.contains(dot) {
+            } else if peer.orphans.contains(dot) && !self.is_stranded(node) {
                 raw_nodes.push((dot, node.clone()));
                 resent.push(dot);
             }
@@ -1547,12 +1593,7 @@ fn read_opt_dot(r: &mut WireReader<'_>, self_dot: Dot) -> Result<Option<Dot>, Wi
 impl<T: WireAtom> WireDecode for Fugue<T> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let FugueDigest {
-            ctx,
-            deleted,
-            pruned,
-            cleared_ro,
-        } = FugueDigest::decode_body(r)?;
+        let [ctx, deleted, pruned, cleared_ro] = decode_fugue_contexts(r)?;
 
         // Minimum per node: dot(2) + parent_flag(1) + side(1) + ro_flag(1) + val_flag(1) = 6 bytes.
         let node_count = r.read_len(6)?;

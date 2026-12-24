@@ -111,3 +111,45 @@ fn lying_member_cannot_cause_permanent_divergence() {
         assert_eq!(d.encode_to_vec().unwrap(), docs[0].encode_to_vec().unwrap());
     }
 }
+
+/// The child's `cleared_ro` marker can reach the replica that pruned its
+/// parent before the child itself; the stranded child must still be repaired.
+#[test]
+fn stranded_child_is_repaired_even_if_its_cleared_marker_arrived_first() {
+    use delta_crdt::{CausalContext, Dot, WireTag, WireWriter};
+    let (mut docs, del_x, ins_y) = concurrent_delete_and_insert();
+    docs[0].join(&del_x);
+    let mut tracker = StabilityTracker::new([1, 2, 3]);
+    assert!(tracker.observe_from(1, &wire_roundtrip(&docs[0].stability_report(1))));
+    tracker.observe_local(2, docs[1].context(), docs[1].deleted_context());
+    // Replica 3 lies about its own row, so B prunes `x` prematurely.
+    assert!(tracker.observe_from(3, &wire_roundtrip(&docs[1].stability_report(3))));
+    let gc = docs[1].compact_tombstones(&tracker);
+    assert!(!gc.is_bottom());
+    // A marker-only delta (cleared_ro = {y}) reaches B before `y` does.
+    let y = Dot::new(3, 1).unwrap();
+    let mut w = WireWriter::begin(WireTag::Fugue).unwrap();
+    for ctx in [
+        CausalContext::new(),
+        CausalContext::new(),
+        CausalContext::new(),
+        CausalContext::from_dot(y),
+    ] {
+        ctx.encode_body(&mut w).unwrap();
+    }
+    w.write_usize(0).unwrap();
+    let marker = Fugue::<char>::decode_from_slice(&w.into_bytes()).unwrap();
+    docs[1].join(&marker);
+    docs[1].join(&ins_y);
+    assert!(docs[1].orphan_context().contains(y), "B holds `y` stranded");
+    docs[0].join(&ins_y);
+    docs[0].join(&gc);
+    docs[2].join(&del_x);
+    docs[2].join(&gc);
+    anti_entropy(&mut docs, 3);
+    for d in &docs {
+        assert_eq!(d.to_text(), "y", "replicas must re-converge");
+        assert!(d.orphan_context().is_empty());
+        assert_eq!(d.encode_to_vec().unwrap(), docs[0].encode_to_vec().unwrap());
+    }
+}

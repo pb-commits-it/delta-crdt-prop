@@ -724,6 +724,7 @@ fn dispatch_fugue(
                         fugue.deleted_context(),
                         fugue.pruned_context(),
                         fugue.cleared_ro_context(),
+                        &fugue.orphan_context(),
                     ],
                 ),
             );

@@ -165,6 +165,26 @@ impl<K: Ord, V> OrderedMap<K, V> {
         }
     }
 
+    /// Inserts a strictly ascending run of new keys. When the whole run falls
+    /// between two neighbouring existing keys (as a fresh run of one
+    /// replica's dots does), the `wasm32` sorted `Vec` takes it in a single
+    /// splice instead of one memmove per key.
+    pub fn insert_run(&mut self, run: Vec<(K, V)>) {
+        #[cfg(target_arch = "wasm32")]
+        if let (Some(first), Some(last)) = (run.first(), run.last()) {
+            let at = self.inner.partition_point(|(k, _)| k < &first.0);
+            if self.inner.get(at).is_none_or(|(k, _)| k > &last.0) {
+                let tail = self.inner.split_off(at);
+                self.inner.extend(run);
+                self.inner.extend(tail);
+                return;
+            }
+        }
+        for (k, v) in run {
+            let _ = self.insert(k, v);
+        }
+    }
+
     /// Removes `key` from the map, returning its value if it was present.
     pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
