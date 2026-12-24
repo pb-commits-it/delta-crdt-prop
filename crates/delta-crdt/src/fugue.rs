@@ -881,8 +881,10 @@ impl<T: Ord + Clone> Fugue<T> {
     /// Every chunk is a valid sub-state (`δ ⊑ self`); applying it and asking
     /// again with the peer's new digest yields the next chunk, so a large
     /// state can reach a peer in messages of bounded size. `complete` is
-    /// `false` while nodes remain. Context differences (`deleted`, `pruned`,
-    /// `cleared_ro`) are interval-compressed and sent whole in every chunk.
+    /// `false` while nodes or context facts remain. The context differences
+    /// (`deleted`, `pruned`, `cleared_ro`) share at most half of the budget
+    /// and are split across chunks as leading interval subsets, so one
+    /// incomplete chunk may carry only part of them.
     pub fn delta_since_bounded(
         &self,
         peer: &FugueDigest,
