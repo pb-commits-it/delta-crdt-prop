@@ -84,6 +84,27 @@ impl<K: Ord, V> OrderedMap<K, V> {
         self.inner.clear();
     }
 
+    /// Returns the underlying sorted `(K, V)` slice on `wasm32`.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn as_slice(&self) -> &[(K, V)] {
+        &self.inner
+    }
+
+    /// Returns a mutable reference to the underlying sorted `(K, V)` vector on `wasm32`.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<(K, V)> {
+        &mut self.inner
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn find_index<Q>(&self, key: &Q) -> Result<usize, usize>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.inner.binary_search_by(|(k, _)| k.borrow().cmp(key))
+    }
+
     /// Returns `true` if the map contains `key`.
     pub fn contains_key<Q>(&self, key: &Q) -> bool
     where
@@ -96,9 +117,7 @@ impl<K: Ord, V> OrderedMap<K, V> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.inner
-                .binary_search_by(|(k, _)| k.borrow().cmp(key))
-                .is_ok()
+            self.find_index(key).is_ok()
         }
     }
 
@@ -114,10 +133,7 @@ impl<K: Ord, V> OrderedMap<K, V> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.inner
-                .binary_search_by(|(k, _)| k.borrow().cmp(key))
-                .ok()
-                .map(|idx| &self.inner[idx].1)
+            self.find_index(key).ok().map(|idx| &self.inner[idx].1)
         }
     }
 
@@ -133,10 +149,7 @@ impl<K: Ord, V> OrderedMap<K, V> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.inner
-                .binary_search_by(|(k, _)| k.borrow().cmp(key))
-                .ok()
-                .map(|idx| &mut self.inner[idx].1)
+            self.find_index(key).ok().map(|idx| &mut self.inner[idx].1)
         }
     }
 
@@ -148,7 +161,7 @@ impl<K: Ord, V> OrderedMap<K, V> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            match self.inner.binary_search_by(|(k, _)| k.cmp(&key)) {
+            match self.find_index(&key) {
                 Ok(idx) => Some(core::mem::replace(&mut self.inner[idx].1, value)),
                 Err(idx) => {
                     self.inner.insert(idx, (key, value));
@@ -170,8 +183,7 @@ impl<K: Ord, V> OrderedMap<K, V> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.inner
-                .binary_search_by(|(k, _)| k.borrow().cmp(key))
+            self.find_index(key)
                 .ok()
                 .map(|idx| self.inner.remove(idx).1)
         }
@@ -343,4 +355,57 @@ impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {
     fn len(&self) -> usize {
         self.inner.len()
     }
+}
+
+/// Compact O(N log N) worst-case iterative heapsort used on `wasm32` to avoid
+/// pulling in ~14 KB of `core::slice::sort::unstable` monomorphizations.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn compact_sort_by<T, F>(slice: &mut [T], mut cmp: F)
+where
+    F: FnMut(&T, &T) -> core::cmp::Ordering,
+{
+    let n = slice.len();
+    if n < 2 {
+        return;
+    }
+    let mut start = n / 2;
+    let mut end = n;
+    while end > 1 {
+        if start > 0 {
+            start -= 1;
+        } else {
+            end -= 1;
+            slice.swap(end, 0);
+        }
+        let mut root = start;
+        loop {
+            let child = root * 2 + 1;
+            if child >= end {
+                break;
+            }
+            let mut swap_idx = root;
+            if cmp(&slice[swap_idx], &slice[child]) == core::cmp::Ordering::Less {
+                swap_idx = child;
+            }
+            if child + 1 < end
+                && cmp(&slice[swap_idx], &slice[child + 1]) == core::cmp::Ordering::Less
+            {
+                swap_idx = child + 1;
+            }
+            if swap_idx == root {
+                break;
+            }
+            slice.swap(root, swap_idx);
+            root = swap_idx;
+        }
+    }
+}
+
+/// Native target delegates directly to `slice::sort_unstable_by`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compact_sort_by<T, F>(slice: &mut [T], cmp: F)
+where
+    F: FnMut(&T, &T) -> core::cmp::Ordering,
+{
+    slice.sort_unstable_by(cmp);
 }

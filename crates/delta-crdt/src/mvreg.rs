@@ -129,6 +129,7 @@ impl<T: Ord + Clone> JoinSemilattice for MvRegister<T> {
         self.entries.is_empty() && self.ctx.is_empty()
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn join(&mut self, other: &Self) {
         if other.is_bottom() {
             return;
@@ -188,6 +189,7 @@ impl<T: Ord + Clone> DeltaCrdt for MvRegister<T> {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn delta_since(&self, peer: &Self::Digest) -> Self {
         let my_live = self.live_context();
         let unseen: Vec<(Dot, T)> = self
@@ -196,9 +198,7 @@ impl<T: Ord + Clone> DeltaCrdt for MvRegister<T> {
             .filter(|(d, _)| !peer.ctx.contains(*d))
             .cloned()
             .collect();
-        let retired_locally = self.ctx.difference(&my_live);
-        let peer_deletes = peer.live.intersect(&retired_locally);
-        let delta_ctx = self.ctx.difference(&peer.ctx).union(&peer_deletes);
+        let delta_ctx = crate::compute_causal_delta_ctx(&self.ctx, &my_live, peer);
         Self {
             entries: unseen,
             ctx: delta_ctx,
@@ -209,6 +209,7 @@ impl<T: Ord + Clone> DeltaCrdt for MvRegister<T> {
 impl<T: WireAtom> WireEncode for MvRegister<T> {
     const WIRE_TAG: WireTag = WireTag::MvRegister;
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn encode_body(&self, w: &mut WireWriter) -> Result<(), WireError> {
         self.ctx.encode_body(w)?;
         w.write_usize(self.entries.len())?;
@@ -221,6 +222,7 @@ impl<T: WireAtom> WireEncode for MvRegister<T> {
 }
 
 impl<T: WireAtom> WireDecode for MvRegister<T> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         let ctx = CausalContext::decode_body(r)?;
         let count = r.read_len(T::MIN_WIRE_BYTES.saturating_add(2))?;

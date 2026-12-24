@@ -177,11 +177,16 @@ impl<T: Ord + Clone> JoinSemilattice for AwOrSet<T> {
         self.entries.is_empty() && self.ctx.is_empty()
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn join(&mut self, other: &Self) {
         if other.is_bottom() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let disjoint = self.ctx.is_disjoint(&other.ctx);
+        #[cfg(target_arch = "wasm32")]
+        let disjoint = false;
+
         if !disjoint {
             self.entries.retain(|elem, self_dots| {
                 let other_dots = other.entries.get(elem);
@@ -194,25 +199,26 @@ impl<T: Ord + Clone> JoinSemilattice for AwOrSet<T> {
         }
 
         for (elem, other_dots) in &other.entries {
+            #[cfg(not(target_arch = "wasm32"))]
             if disjoint {
                 if let Some(self_dots) = self.entries.get_mut(elem) {
                     merge_sorted_dots(self_dots, other_dots);
                 } else {
                     self.entries.insert(elem.clone(), other_dots.clone());
                 }
-            } else {
-                let mut added: Vec<Dot> = Vec::new();
-                for &d in other_dots {
-                    if !self.ctx.contains(d) {
-                        added.push(d);
-                    }
+                continue;
+            }
+            let mut added: Vec<Dot> = Vec::new();
+            for &d in other_dots {
+                if !self.ctx.contains(d) {
+                    added.push(d);
                 }
-                if !added.is_empty() {
-                    if let Some(self_dots) = self.entries.get_mut(elem) {
-                        merge_sorted_dots(self_dots, &added);
-                    } else {
-                        self.entries.insert(elem.clone(), added);
-                    }
+            }
+            if !added.is_empty() {
+                if let Some(self_dots) = self.entries.get_mut(elem) {
+                    merge_sorted_dots(self_dots, &added);
+                } else {
+                    self.entries.insert(elem.clone(), added);
                 }
             }
         }
@@ -231,6 +237,7 @@ impl<T: Ord + Clone> DeltaCrdt for AwOrSet<T> {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn delta_since(&self, peer: &Self::Digest) -> Self {
         let my_live = self.live_context();
         let mut delta_entries = OrderedMap::new();
@@ -244,9 +251,7 @@ impl<T: Ord + Clone> DeltaCrdt for AwOrSet<T> {
                 delta_entries.insert(elem.clone(), unseen);
             }
         }
-        let retired_locally = self.ctx.difference(&my_live);
-        let peer_deletes = peer.live.intersect(&retired_locally);
-        let delta_ctx = self.ctx.difference(&peer.ctx).union(&peer_deletes);
+        let delta_ctx = crate::compute_causal_delta_ctx(&self.ctx, &my_live, peer);
         Self {
             entries: delta_entries,
             ctx: delta_ctx,
@@ -257,6 +262,7 @@ impl<T: Ord + Clone> DeltaCrdt for AwOrSet<T> {
 impl<T: Ord + WireAtom> WireEncode for AwOrSet<T> {
     const WIRE_TAG: WireTag = WireTag::AwOrSet;
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn encode_body(&self, w: &mut WireWriter) -> Result<(), WireError> {
         self.ctx.encode_body(w)?;
         w.write_usize(self.entries.len())?;
@@ -272,6 +278,7 @@ impl<T: Ord + WireAtom> WireEncode for AwOrSet<T> {
 }
 
 impl<T: Ord + WireAtom> WireDecode for AwOrSet<T> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         let ctx = CausalContext::decode_body(r)?;
         // Minimum per entry: elem(MIN_WIRE_BYTES) + dot_len(1) + 1 dot(2).

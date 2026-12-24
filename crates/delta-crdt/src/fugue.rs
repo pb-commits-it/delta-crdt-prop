@@ -119,11 +119,10 @@ impl WireEncode for FugueDigest {
 }
 
 impl WireDecode for FugueDigest {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let ctx = CausalContext::decode_body(r)?;
-        let deleted = CausalContext::decode_body(r)?;
-        let pruned = CausalContext::decode_body(r)?;
-        let cleared_ro = CausalContext::decode_body(r)?;
+        let (ctx, deleted) = CausalContext::decode_pair(r)?;
+        let (pruned, cleared_ro) = CausalContext::decode_pair(r)?;
         if !pruned.is_subset_of(&ctx) || !pruned.is_subset_of(&deleted) {
             return Err(WireError::InvalidData);
         }
@@ -168,18 +167,25 @@ impl<T> Default for Fugue<T> {
 struct DagReadiness {
     parent_idx: Vec<usize>,
     ro_idx: Vec<usize>,
-    depth: Vec<u32>,
+    depth: Vec<usize>,
     ready_order: Vec<usize>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct GcCounts {
     dots: Vec<Dot>,
     root_slot: usize,
-    child_count: Vec<usize>,
     unique_child: Vec<usize>,
     side_siblings: Vec<usize>,
     ro_ref_count: Vec<usize>,
     parent_slot: Vec<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GcCounts {
+    fn child_count(&self, slot: usize) -> usize {
+        self.side_siblings[slot * 2] + self.side_siblings[slot * 2 + 1]
+    }
 }
 
 impl<T> Fugue<T> {
@@ -193,6 +199,28 @@ impl<T> Fugue<T> {
             cleared_ro: CausalContext::new(),
             visible: Vec::new(),
         }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn from_raw_parts(
+        raw_nodes: Vec<(Dot, FugueNode<T>)>,
+        ctx: CausalContext,
+        deleted: CausalContext,
+        pruned: CausalContext,
+        cleared_ro: CausalContext,
+    ) -> Self {
+        let mut fugue = Self {
+            nodes: OrderedMap::from_sorted_unique(raw_nodes),
+            ctx,
+            deleted,
+            pruned,
+            cleared_ro,
+            visible: Vec::new(),
+        };
+        if !fugue.nodes.is_empty() {
+            fugue.rebuild_visible();
+        }
+        fugue
     }
 
     /// Returns the number of currently visible (live) elements.
@@ -251,6 +279,11 @@ impl<T> Fugue<T> {
         &self.pruned
     }
 
+    /// Returns a reference to the context of nodes with cleared `right_origin`.
+    pub fn cleared_ro_context(&self) -> &CausalContext {
+        &self.cleared_ro
+    }
+
     /// Produces a [`StabilityReport`] for decentralized tombstone GC gossip.
     pub fn stability_report(&self, replica: ReplicaId) -> StabilityReport {
         StabilityReport {
@@ -284,6 +317,8 @@ impl<T> Fugue<T> {
     /// Rebuilds the cached `visible` order using iterative Kahn topological
     /// readiness over the combined `(parent, Side::Right right_origin)` DAG and
     /// iterative `FugueMax` tree traversal.
+    #[allow(clippy::too_many_lines)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn rebuild_visible(&mut self) {
         self.visible.clear();
         let node_len = self.nodes.len();
@@ -291,32 +326,72 @@ impl<T> Fugue<T> {
             return;
         }
 
-        let mut dots = Vec::with_capacity(node_len);
-        let mut raw_nodes: Vec<&FugueNode<T>> = Vec::with_capacity(node_len);
-        for (&dot, node) in &self.nodes {
-            dots.push(dot);
-            raw_nodes.push(node);
+        let sentinel_root = node_len;
+        let sentinel_missing = node_len + 1;
+        // Bit 0: 1 if Side::Right, 0 if Side::Left. Bit 1: 1 if live (`value.is_some()`).
+        let mut flags = Vec::with_capacity(node_len);
+        let mut parent_idx = vec![sentinel_missing; node_len];
+        let mut ro_idx = vec![sentinel_missing; node_len];
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let dots: Vec<Dot> = self.nodes.keys().copied().collect();
+
+        for (idx, (_, node)) in self.nodes.iter().enumerate() {
+            flags.push((node.side as usize) | (usize::from(node.value.is_some()) << 1));
+            #[cfg(target_arch = "wasm32")]
+            let (p, r) = {
+                let slice = self.nodes.as_slice();
+                let p = resolve_slice_dot(slice, node.parent, idx, sentinel_root, sentinel_missing);
+                let r = if node.side == Side::Right {
+                    resolve_slice_dot(
+                        slice,
+                        node.right_origin,
+                        idx,
+                        sentinel_root,
+                        sentinel_missing,
+                    )
+                } else {
+                    sentinel_root
+                };
+                (p, r)
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let (p, r) = {
+                let p = resolve_dot_slot(&dots, node.parent, idx, sentinel_root, sentinel_missing);
+                let r = if node.side == Side::Right {
+                    resolve_dot_slot(
+                        &dots,
+                        node.right_origin,
+                        idx,
+                        sentinel_root,
+                        sentinel_missing,
+                    )
+                } else {
+                    sentinel_root
+                };
+                (p, r)
+            };
+            parent_idx[idx] = p;
+            ro_idx[idx] = r;
         }
 
-        let sentinel_root = node_len;
-        let dag = compute_dag_readiness(&dots, &raw_nodes, sentinel_root);
+        let dag = compute_dag_readiness(parent_idx, ro_idx, sentinel_root);
         if dag.ready_order.is_empty() {
             return;
         }
 
-        let mut left_children: Vec<Vec<usize>> = vec![Vec::new(); node_len + 1];
-        let mut right_children: Vec<Vec<usize>> = vec![Vec::new(); node_len + 1];
+        // Intrusive linked lists in one flat `Vec<usize>`:
+        // `[child_head(2*(n+1)), child_next(n)]`.
+        let head_len = 2 * (node_len + 1);
+        let mut child_links = vec![usize::MAX; head_len + node_len];
         for &idx in &dag.ready_order {
-            let p_idx = dag.parent_idx[idx];
-            match raw_nodes[idx].side {
-                Side::Left => left_children[p_idx].push(idx),
-                Side::Right => right_children[p_idx].push(idx),
-            }
+            let slot = dag.parent_idx[idx] * 2 + (flags[idx] & 1);
+            child_links[head_len + idx] = child_links[slot];
+            child_links[slot] = idx;
         }
 
         let cmp_ctx = TreeCmpCtx {
-            dots: &dots,
-            nodes: &raw_nodes,
+            flags: &flags,
             parent_idx: &dag.parent_idx,
             ro_idx: &dag.ro_idx,
             depth: &dag.depth,
@@ -324,69 +399,75 @@ impl<T> Fugue<T> {
             max_steps: dag.ready_order.len().saturating_add(1),
         };
 
-        for children in &mut left_children {
-            if children.len() > 1 {
-                children.sort_unstable_by(|&a, &b| dots[a].cmp(&dots[b]));
-            }
-        }
-        for children in &mut right_children {
-            if children.len() > 1 {
-                children.sort_unstable_by(|&a, &b| cmp_ctx.cmp_right_siblings(a, b));
-            }
-        }
+        // Explicit stack of `(node_index << 1) | expanded_bit`.
+        let mut stack = vec![sentinel_root << 1];
+        let mut children_buf = Vec::new();
 
-        let mut stack: Vec<(usize, bool)> =
-            Vec::with_capacity(dag.ready_order.len().min(256).saturating_add(1));
-        stack.push((sentinel_root, false));
-
-        while let Some((cur, expanded)) = stack.pop() {
+        while let Some(frame) = stack.pop() {
+            let cur = frame >> 1;
+            let expanded = (frame & 1) != 0;
             if !expanded {
-                for &rc in right_children[cur].iter().rev() {
-                    stack.push((rc, false));
+                let mut side = 1usize;
+                loop {
+                    if side == 0 && cur != sentinel_root {
+                        stack.push((cur << 1) | 1);
+                    }
+                    collect_children(
+                        &child_links[..head_len],
+                        &child_links[head_len..],
+                        cur * 2 + side,
+                        &mut children_buf,
+                    );
+                    if children_buf.len() > 1 {
+                        crate::map::compact_sort_by(&mut children_buf, |&a, &b| {
+                            if side != 0 {
+                                cmp_ctx.cmp_right_siblings(a, b)
+                            } else {
+                                a.cmp(&b)
+                            }
+                        });
+                    }
+                    for &child in children_buf.iter().rev() {
+                        stack.push(child << 1);
+                    }
+                    if side == 0 {
+                        break;
+                    }
+                    side = 0;
                 }
-                if cur != sentinel_root {
-                    stack.push((cur, true));
-                }
-                for &lc in left_children[cur].iter().rev() {
-                    stack.push((lc, false));
-                }
-            } else if raw_nodes[cur].value.is_some() {
+            } else if (flags[cur] & 2) != 0 {
+                #[cfg(target_arch = "wasm32")]
+                self.visible.push(self.nodes.as_slice()[cur].0);
+                #[cfg(not(target_arch = "wasm32"))]
                 self.visible.push(dots[cur]);
             }
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn build_gc_counts(&self) -> GcCounts {
         let n = self.nodes.len();
         let dots: Vec<Dot> = self.nodes.keys().copied().collect();
         let root_slot = n;
         let orphan_slot = n + 1;
 
-        let mut child_count = vec![0usize; n + 1];
         let mut unique_child = vec![0usize; n + 1];
         let mut side_siblings = vec![0usize; 2 * (n + 1)];
         let mut ro_ref_count = vec![0usize; n];
         let mut parent_slot = vec![orphan_slot; n];
 
-        for (idx, &dot) in dots.iter().enumerate() {
-            if let Some(node) = self.nodes.get(&dot) {
-                let p_slot = match node.parent {
-                    None => root_slot,
-                    Some(p) => dots.binary_search(&p).unwrap_or(orphan_slot),
-                };
-                parent_slot[idx] = p_slot;
-                if p_slot <= root_slot {
-                    child_count[p_slot] += 1;
-                    unique_child[p_slot] = idx;
-                    let sib_idx = p_slot * 2 + (node.side as usize);
-                    side_siblings[sib_idx] += 1;
-                }
-                if node.side == Side::Right {
-                    if let Some(ro) = node.right_origin {
-                        if let Ok(target_idx) = dots.binary_search(&ro) {
-                            ro_ref_count[target_idx] += 1;
-                        }
-                    }
+        for (idx, (_, node)) in self.nodes.iter().enumerate() {
+            let p_slot = resolve_dot_slot(&dots, node.parent, idx, root_slot, orphan_slot);
+            parent_slot[idx] = p_slot;
+            if p_slot <= root_slot {
+                unique_child[p_slot] = idx;
+                side_siblings[p_slot * 2 + (node.side as usize)] += 1;
+            }
+            if node.side == Side::Right {
+                let r_slot =
+                    resolve_dot_slot(&dots, node.right_origin, idx, root_slot, orphan_slot);
+                if r_slot < n {
+                    ro_ref_count[r_slot] += 1;
                 }
             }
         }
@@ -394,7 +475,6 @@ impl<T> Fugue<T> {
         GcCounts {
             dots,
             root_slot,
-            child_count,
             unique_child,
             side_siblings,
             ro_ref_count,
@@ -403,54 +483,130 @@ impl<T> Fugue<T> {
     }
 }
 
-fn compute_dag_readiness<T>(
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn resolve_slice_dot<T>(
+    slice: &[(Dot, FugueNode<T>)],
+    target: Option<Dot>,
+    self_idx: usize,
+    sentinel_root: usize,
+    sentinel_missing: usize,
+) -> usize {
+    match target {
+        None => sentinel_root,
+        Some(d) => match slice.binary_search_by_key(&d, |&(k, _)| k) {
+            Ok(found) if found != self_idx => found,
+            _ => sentinel_missing,
+        },
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_dot_slot(
     dots: &[Dot],
-    raw_nodes: &[&FugueNode<T>],
+    target: Option<Dot>,
+    self_idx: usize,
+    sentinel_root: usize,
+    sentinel_missing: usize,
+) -> usize {
+    match target {
+        None => sentinel_root,
+        Some(d) => match dots.binary_search(&d) {
+            Ok(found) if found != self_idx => found,
+            _ => sentinel_missing,
+        },
+    }
+}
+
+fn collect_children(head: &[usize], next: &[usize], slot: usize, out: &mut Vec<usize>) {
+    out.clear();
+    let mut cur = head[slot];
+    while cur != usize::MAX {
+        out.push(cur);
+        cur = next[cur];
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn compute_dag_readiness(
+    parent_idx: Vec<usize>,
+    ro_idx: Vec<usize>,
     sentinel_root: usize,
 ) -> DagReadiness {
-    let node_len = dots.len();
+    let node_len = parent_idx.len();
+    let mut depth = vec![0usize; node_len];
+    let mut ready_order = Vec::with_capacity(node_len);
+
+    for pass in 0..node_len {
+        let mut progress = false;
+        let forward = pass % 2 == 0;
+        for step in 0..node_len {
+            let idx = if forward { step } else { node_len - 1 - step };
+            if depth[idx] != 0 {
+                continue;
+            }
+            let p_slot = parent_idx[idx];
+            let r_slot = ro_idx[idx];
+            let p_ready = p_slot == sentinel_root || (p_slot < node_len && depth[p_slot] != 0);
+            let r_ready = r_slot == sentinel_root || (r_slot < node_len && depth[r_slot] != 0);
+            if p_ready && r_ready {
+                depth[idx] = if p_slot == sentinel_root {
+                    1
+                } else {
+                    depth[p_slot].saturating_add(1)
+                };
+                ready_order.push(idx);
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    DagReadiness {
+        parent_idx,
+        ro_idx,
+        depth,
+        ready_order,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_dag_readiness(
+    parent_idx: Vec<usize>,
+    ro_idx: Vec<usize>,
+    sentinel_root: usize,
+) -> DagReadiness {
+    let node_len = parent_idx.len();
     let sentinel_missing = node_len + 1;
 
-    let mut parent_idx = vec![sentinel_missing; node_len];
-    let mut ro_idx = vec![sentinel_missing; node_len];
-    let mut in_deg = vec![0u8; node_len];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); node_len];
+    let mut in_deg = vec![0usize; node_len];
+    let mut dep_head = vec![usize::MAX; node_len];
+    let mut dep_to = Vec::with_capacity(node_len);
+    let mut dep_next = Vec::with_capacity(node_len);
 
     for idx in 0..node_len {
-        let node = raw_nodes[idx];
-        let p_slot = match node.parent {
-            None => sentinel_root,
-            Some(p) => match dots.binary_search(&p) {
-                Ok(found) if found != idx => found,
-                _ => sentinel_missing,
-            },
-        };
-        let target_ro = if node.side == Side::Right {
-            match node.right_origin {
-                None => sentinel_root,
-                Some(ro) => match dots.binary_search(&ro) {
-                    Ok(found) if found != idx => found,
-                    _ => sentinel_missing,
-                },
-            }
-        } else {
-            sentinel_root
-        };
-
+        let p_slot = parent_idx[idx];
+        let target_ro = ro_idx[idx];
         if p_slot == sentinel_missing || target_ro == sentinel_missing {
-            in_deg[idx] = u8::MAX;
+            in_deg[idx] = usize::MAX;
             continue;
         }
-
-        parent_idx[idx] = p_slot;
-        ro_idx[idx] = target_ro;
-        let mut deg = 0u8;
+        let mut deg = 0usize;
         if p_slot != sentinel_root {
-            dependents[p_slot].push(idx);
+            let edge = dep_to.len();
+            dep_to.push(idx);
+            dep_next.push(dep_head[p_slot]);
+            dep_head[p_slot] = edge;
             deg += 1;
         }
         if target_ro != sentinel_root && target_ro != p_slot {
-            dependents[target_ro].push(idx);
+            let edge = dep_to.len();
+            dep_to.push(idx);
+            dep_next.push(dep_head[target_ro]);
+            dep_head[target_ro] = edge;
             deg += 1;
         }
         in_deg[idx] = deg;
@@ -463,7 +619,7 @@ fn compute_dag_readiness<T>(
         }
     }
 
-    let mut depth = vec![0u32; node_len];
+    let mut depth = vec![0usize; node_len];
     let mut head = 0usize;
     while head < ready_order.len() {
         let cur = ready_order[head];
@@ -474,13 +630,16 @@ fn compute_dag_readiness<T>(
         } else {
             depth[p_slot].saturating_add(1)
         };
-        for &dep in &dependents[cur] {
-            if in_deg[dep] != u8::MAX && in_deg[dep] > 0 {
+        let mut edge = dep_head[cur];
+        while edge != usize::MAX {
+            let dep = dep_to[edge];
+            if in_deg[dep] != usize::MAX && in_deg[dep] > 0 {
                 in_deg[dep] -= 1;
                 if in_deg[dep] == 0 {
                     ready_order.push(dep);
                 }
             }
+            edge = dep_next[edge];
         }
     }
 
@@ -492,25 +651,24 @@ fn compute_dag_readiness<T>(
     }
 }
 
-struct TreeCmpCtx<'a, T> {
-    dots: &'a [Dot],
-    nodes: &'a [&'a FugueNode<T>],
+struct TreeCmpCtx<'a> {
+    flags: &'a [usize],
     parent_idx: &'a [usize],
     ro_idx: &'a [usize],
-    depth: &'a [u32],
+    depth: &'a [usize],
     sentinel_root: usize,
     max_steps: usize,
 }
 
-impl<T> TreeCmpCtx<'_, T> {
+impl TreeCmpCtx<'_> {
     /// Compares two `Side::Right` siblings under the same parent in `FugueMax` order:
     /// descending by `tree_order(right_origin)` (`None` = `+∞` first), tie-breaking
-    /// ascending by `Dot`.
+    /// ascending by `Dot` (equivalent to ascending index since nodes are sorted by `Dot`).
     fn cmp_right_siblings(&self, a: usize, b: usize) -> Ordering {
         let ra = self.ro_idx[a];
         let rb = self.ro_idx[b];
         if ra == rb {
-            return self.dots[a].cmp(&self.dots[b]);
+            return a.cmp(&b);
         }
         if ra == self.sentinel_root {
             return Ordering::Less;
@@ -518,11 +676,27 @@ impl<T> TreeCmpCtx<'_, T> {
         if rb == self.sentinel_root {
             return Ordering::Greater;
         }
-        self.cmp_tree(rb, ra)
-            .then_with(|| self.dots[a].cmp(&self.dots[b]))
+        self.cmp_tree(rb, ra).then_with(|| a.cmp(&b))
+    }
+
+    fn walk_up_to(&self, mut c: usize, mut steps: usize, target: usize) -> Result<usize, Ordering> {
+        while steps > 0 {
+            let p = self.parent_idx[c];
+            if p == target {
+                return Err(if (self.flags[c] & 1) == 0 {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                });
+            }
+            c = p;
+            steps -= 1;
+        }
+        Ok(c)
     }
 
     /// Iterative tail-loop `FugueMax` tree-order comparator on two ready nodes.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn cmp_tree(&self, mut x: usize, mut y: usize) -> Ordering {
         for _ in 0..self.max_steps {
             if x == y {
@@ -530,30 +704,18 @@ impl<T> TreeCmpCtx<'_, T> {
             }
             let mut cx = x;
             let mut cy = y;
-            let mut dx = self.depth[cx];
-            let mut dy = self.depth[cy];
-
-            while dx > dy {
-                let p = self.parent_idx[cx];
-                if p == cy {
-                    return match self.nodes[cx].side {
-                        Side::Left => Ordering::Less,
-                        Side::Right => Ordering::Greater,
-                    };
-                }
-                cx = p;
-                dx -= 1;
-            }
-            while dy > dx {
-                let p = self.parent_idx[cy];
-                if p == cx {
-                    return match self.nodes[cy].side {
-                        Side::Left => Ordering::Greater,
-                        Side::Right => Ordering::Less,
-                    };
-                }
-                cy = p;
-                dy -= 1;
+            let dx = self.depth[cx];
+            let dy = self.depth[cy];
+            match dx.cmp(&dy) {
+                Ordering::Greater => match self.walk_up_to(cx, dx - dy, cy) {
+                    Ok(next) => cx = next,
+                    Err(ord) => return ord,
+                },
+                Ordering::Less => match self.walk_up_to(cy, dy - dx, cx) {
+                    Ok(next) => cy = next,
+                    Err(ord) => return ord.reverse(),
+                },
+                Ordering::Equal => {}
             }
 
             while self.parent_idx[cx] != self.parent_idx[cy] {
@@ -561,15 +723,17 @@ impl<T> TreeCmpCtx<'_, T> {
                 cy = self.parent_idx[cy];
             }
 
-            match (self.nodes[cx].side, self.nodes[cy].side) {
-                (Side::Left, Side::Right) => return Ordering::Less,
-                (Side::Right, Side::Left) => return Ordering::Greater,
-                (Side::Left, Side::Left) => return self.dots[cx].cmp(&self.dots[cy]),
-                (Side::Right, Side::Right) => {
+            let sx = self.flags[cx] & 1;
+            let sy = self.flags[cy] & 1;
+            match (sx, sy) {
+                (0, 1) => return Ordering::Less,
+                (1, 0) => return Ordering::Greater,
+                (0, 0) => return cx.cmp(&cy),
+                _ => {
                     let rx = self.ro_idx[cx];
                     let ry = self.ro_idx[cy];
                     if rx == ry {
-                        return self.dots[cx].cmp(&self.dots[cy]);
+                        return cx.cmp(&cy);
                     }
                     if rx == self.sentinel_root {
                         return Ordering::Less;
@@ -582,7 +746,7 @@ impl<T> TreeCmpCtx<'_, T> {
                 }
             }
         }
-        self.dots[x].cmp(&self.dots[y])
+        x.cmp(&y)
     }
 }
 
@@ -596,6 +760,16 @@ impl Fugue<char> {
             }
         }
         out
+    }
+
+    /// Appends the UTF-8 encoding of all currently visible characters into `out`.
+    pub fn write_utf8_to(&self, out: &mut Vec<u8>) {
+        let mut tmp = [0u8; 4];
+        for &dot in &self.visible {
+            if let Some(ch) = self.nodes.get(&dot).and_then(|n| n.value) {
+                out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            }
+        }
     }
 }
 
@@ -656,15 +830,17 @@ impl<T: Ord + Clone> Fugue<T> {
         };
 
         self.nodes.insert(dot, node.clone());
+        #[cfg(target_arch = "wasm32")]
+        self.rebuild_visible();
+        #[cfg(not(target_arch = "wasm32"))]
         self.visible.insert(index, dot);
 
-        let mut delta_nodes = OrderedMap::with_capacity(1);
         let delta_visible = if parent.is_none() && right_origin.is_none() {
             vec![dot]
         } else {
             Vec::new()
         };
-        delta_nodes.insert(dot, node);
+        let delta_nodes = OrderedMap::from_sorted_unique(vec![(dot, node)]);
 
         Ok(Self {
             nodes: delta_nodes,
@@ -683,11 +859,16 @@ impl<T: Ord + Clone> Fugue<T> {
         if index >= len {
             return Err(FugueError::IndexOutOfBounds { index, len });
         }
+        #[cfg(target_arch = "wasm32")]
+        let dot = self.visible[index];
+        #[cfg(not(target_arch = "wasm32"))]
         let dot = self.visible.remove(index);
         if let Some(node) = self.nodes.get_mut(&dot) {
             node.value = None;
         }
         self.deleted.insert_dot(dot);
+        #[cfg(target_arch = "wasm32")]
+        self.rebuild_visible();
 
         Ok(Self {
             nodes: OrderedMap::new(),
@@ -703,6 +884,135 @@ impl<T: Ord + Clone> Fugue<T> {
     /// `tracker`, returning the minimal GC delta (`pruned`, `cleared_ro`, and
     /// any re-parented surviving children).
     #[must_use]
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_lines)]
+    #[inline(never)]
+    pub fn compact_tombstones(&mut self, tracker: &StabilityTracker) -> Self {
+        let del_s2 = tracker.del_stable_2(&self.ctx).intersect(&self.deleted);
+        let ctx_s2 = tracker.ctx_stable_2(&self.ctx);
+        let ctx_s1 = tracker.ctx_stable_1();
+        if del_s2.is_empty() && ctx_s2.is_empty() {
+            return Self::bottom();
+        }
+        let mut gc_pruned = CausalContext::new();
+        let mut gc_cleared_ro = CausalContext::new();
+        let mut reparented = CausalContext::new();
+        let max_rounds = self.nodes.len().saturating_add(1);
+        for _ in 0..max_rounds {
+            let n = self.nodes.len();
+            if n == 0 {
+                break;
+            }
+            let root_slot = n;
+            let orphan_slot = n + 1;
+            // Single flat scratch buffer:
+            // [side_siblings(2*(n+1)), ro_refs(n), parent_slot(n), unique_child(n+1)]
+            let sib_len = 2 * (n + 1);
+            let ro_off = sib_len;
+            let par_off = ro_off + n;
+            let uq_off = par_off + n;
+            let mut scratch = vec![0usize; uq_off + n + 1];
+            {
+                let slice = self.nodes.as_slice();
+                for (idx, (_, node)) in slice.iter().enumerate() {
+                    let p = resolve_slice_dot(slice, node.parent, idx, root_slot, orphan_slot);
+                    scratch[par_off + idx] = p;
+                    if p <= root_slot {
+                        scratch[uq_off + p] = idx;
+                        scratch[p * 2 + (node.side as usize)] += 1;
+                    }
+                    if node.side == Side::Right {
+                        let r = resolve_slice_dot(
+                            slice,
+                            node.right_origin,
+                            idx,
+                            root_slot,
+                            orphan_slot,
+                        );
+                        if r < n {
+                            scratch[ro_off + r] += 1;
+                        }
+                    }
+                }
+            }
+            let mut progress = false;
+            for idx in 0..n {
+                let p = scratch[par_off + idx];
+                if p <= root_slot && scratch[p * 2 + 1] == 1 {
+                    let (dot, node) = &mut self.nodes.as_mut_vec()[idx];
+                    let dot = *dot;
+                    if node.side == Side::Right
+                        && node.right_origin.is_some()
+                        && ctx_s2.contains(dot)
+                    {
+                        node.right_origin = None;
+                        gc_cleared_ro.insert_dot(dot);
+                        progress = true;
+                    }
+                }
+            }
+            if progress {
+                continue;
+            }
+            for idx in (0..n).rev() {
+                let dot = self.nodes.as_slice()[idx].0;
+                if scratch[idx * 2] + scratch[idx * 2 + 1] == 0
+                    && scratch[ro_off + idx] == 0
+                    && del_s2.contains(dot)
+                {
+                    self.nodes.as_mut_vec().remove(idx);
+                    gc_pruned.insert_dot(dot);
+                    progress = true;
+                }
+            }
+            if progress {
+                continue;
+            }
+            for idx in 0..n {
+                let p = scratch[par_off + idx];
+                if p > root_slot
+                    || scratch[idx * 2] + scratch[idx * 2 + 1] != 1
+                    || scratch[ro_off + idx] != 0
+                {
+                    continue;
+                }
+                let (dot, t_parent, t_side) = {
+                    let (d, t) = &self.nodes.as_slice()[idx];
+                    (*d, t.parent, t.side)
+                };
+                if scratch[p * 2 + (t_side as usize)] != 1 || !del_s2.contains(dot) {
+                    continue;
+                }
+                let c_idx = scratch[uq_off + idx];
+                let c_dot = self.nodes.as_slice()[c_idx].0;
+                if c_idx == idx || t_parent == Some(c_dot) || !ctx_s1.contains(c_dot) {
+                    continue;
+                }
+                let c_node = &mut self.nodes.as_mut_vec()[c_idx].1;
+                c_node.parent = t_parent;
+                c_node.side = t_side;
+                c_node.right_origin = None;
+                gc_cleared_ro.insert_dot(c_dot);
+                reparented.insert_dot(c_dot);
+                self.nodes.as_mut_vec().remove(idx);
+                gc_pruned.insert_dot(dot);
+                progress = true;
+                break;
+            }
+            if !progress {
+                break;
+            }
+        }
+        self.pruned.join(&gc_pruned);
+        self.cleared_ro.join(&gc_cleared_ro);
+        self.build_gc_delta(gc_pruned, gc_cleared_ro, &reparented)
+    }
+
+    /// Runs decentralized 2-round causal-stability tombstone compaction against
+    /// `tracker`, returning the minimal GC delta (`pruned`, `cleared_ro`, and
+    /// any re-parented surviving children).
+    #[must_use]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn compact_tombstones(&mut self, tracker: &StabilityTracker) -> Self {
         let del_s2 = tracker.del_stable_2(&self.ctx);
         let ctx_s2 = tracker.ctx_stable_2(&self.ctx);
@@ -714,7 +1024,7 @@ impl<T: Ord + Clone> Fugue<T> {
 
         let mut gc_pruned = CausalContext::new();
         let mut gc_cleared_ro = CausalContext::new();
-        let mut reparented: Vec<Dot> = Vec::new();
+        let mut reparented = CausalContext::new();
 
         let max_rounds = self.nodes.len().saturating_add(1);
         for _ in 0..max_rounds {
@@ -741,9 +1051,10 @@ impl<T: Ord + Clone> Fugue<T> {
             }
         }
 
-        self.build_gc_delta(gc_pruned, gc_cleared_ro, reparented)
+        self.build_gc_delta(gc_pruned, gc_cleared_ro, &reparented)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn gc_clear_dead_right_origins(
         &mut self,
         counts: &mut GcCounts,
@@ -776,6 +1087,7 @@ impl<T: Ord + Clone> Fugue<T> {
         progress
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn gc_prune_leaves(
         &mut self,
         counts: &GcCounts,
@@ -784,7 +1096,7 @@ impl<T: Ord + Clone> Fugue<T> {
     ) -> bool {
         let mut pruned_any = false;
         for (idx, &dot) in counts.dots.iter().enumerate() {
-            if counts.child_count[idx] == 0
+            if counts.child_count(idx) == 0
                 && counts.ro_ref_count[idx] == 0
                 && self.deleted.contains(dot)
                 && del_s2.contains(dot)
@@ -798,6 +1110,7 @@ impl<T: Ord + Clone> Fugue<T> {
         pruned_any
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     fn gc_collapse_chains(
         &mut self,
@@ -807,23 +1120,23 @@ impl<T: Ord + Clone> Fugue<T> {
         ctx_s1: &CausalContext,
         gc_pruned: &mut CausalContext,
         gc_cleared_ro: &mut CausalContext,
-        reparented: &mut Vec<Dot>,
+        reparented: &mut CausalContext,
     ) -> bool {
-        let mut touched = vec![false; counts.dots.len() + 1];
+        let mut touched = vec![0usize; counts.dots.len() + 1];
         let mut progress = false;
         for (idx, &dot) in counts.dots.iter().enumerate() {
             let p_slot = counts.parent_slot[idx];
-            if p_slot > counts.root_slot || touched[idx] || touched[p_slot] {
+            if p_slot > counts.root_slot || touched[idx] != 0 || touched[p_slot] != 0 {
                 continue;
             }
-            if counts.child_count[idx] != 1 || counts.ro_ref_count[idx] != 0 {
+            if counts.child_count(idx) != 1 || counts.ro_ref_count[idx] != 0 {
                 continue;
             }
             if !self.deleted.contains(dot) || !del_s2.contains(dot) || !ctx_s2.contains(dot) {
                 continue;
             }
             let child_idx = counts.unique_child[idx];
-            if touched[child_idx] || child_idx == idx {
+            if touched[child_idx] != 0 || child_idx == idx {
                 continue;
             }
             let child_dot = counts.dots[child_idx];
@@ -848,15 +1161,15 @@ impl<T: Ord + Clone> Fugue<T> {
             }
             self.cleared_ro.insert_dot(child_dot);
             gc_cleared_ro.insert_dot(child_dot);
-            reparented.push(child_dot);
+            reparented.insert_dot(child_dot);
 
             self.nodes.remove(&dot);
             self.pruned.insert_dot(dot);
             gc_pruned.insert_dot(dot);
 
-            touched[idx] = true;
-            touched[p_slot] = true;
-            touched[child_idx] = true;
+            touched[idx] = 1;
+            touched[p_slot] = 1;
+            touched[child_idx] = 1;
             progress = true;
         }
         progress
@@ -866,37 +1179,32 @@ impl<T: Ord + Clone> Fugue<T> {
         &self,
         gc_pruned: CausalContext,
         gc_cleared_ro: CausalContext,
-        reparented: Vec<Dot>,
+        reparented: &CausalContext,
     ) -> Self {
         if gc_pruned.is_empty() && gc_cleared_ro.is_empty() {
             return Self::bottom();
         }
-        let mut delta_nodes = OrderedMap::new();
-        let mut delta_ctx = gc_pruned.clone();
-        let mut delta_deleted = gc_pruned.clone();
-        for dot in reparented {
-            if let Some(node) = self.nodes.get(&dot) {
-                delta_nodes.insert(dot, node.clone());
-                delta_ctx.insert_dot(dot);
-                if self.deleted.contains(dot) {
-                    delta_deleted.insert_dot(dot);
+        let surviving = reparented.difference(&gc_pruned);
+        let mut raw_nodes = Vec::new();
+        if !surviving.is_empty() {
+            for (&dot, node) in &self.nodes {
+                if surviving.contains(dot) {
+                    raw_nodes.push((dot, node.clone()));
                 }
             }
         }
-        let mut gc_delta = Self {
-            nodes: delta_nodes,
-            ctx: delta_ctx,
-            deleted: delta_deleted,
-            pruned: gc_pruned,
-            cleared_ro: gc_cleared_ro,
-            visible: Vec::new(),
-        };
-        if !gc_delta.nodes.is_empty() {
-            gc_delta.rebuild_visible();
-        }
-        gc_delta
+        let delta_ctx = gc_pruned.union(&surviving);
+        let delta_deleted = gc_pruned.union(&surviving.intersect(&self.deleted));
+        Self::from_raw_parts(
+            raw_nodes,
+            delta_ctx,
+            delta_deleted,
+            gc_pruned,
+            gc_cleared_ro,
+        )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn join_fast_unpruned(&mut self, other: &Self) {
         let del_changed = self.deleted.join_changed(&other.deleted);
         let _ = self.ctx.join_changed(&other.ctx);
@@ -986,127 +1294,147 @@ impl<T: Ord + Clone> Fugue<T> {
         (cur_p, cur_s, moved)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merge_single_node(
         &self,
         other: &Self,
         dot: Dot,
-        self_node: &FugueNode<T>,
+        primary: &FugueNode<T>,
+        secondary: Option<&FugueNode<T>>,
         all_pruned: &CausalContext,
         all_deleted: &CausalContext,
         all_cleared_ro: &mut CausalContext,
     ) -> FugueNode<T> {
         let (p_a, s_a, moved_a) =
-            self.resolve_parent_across(other, self_node.parent, self_node.side, all_pruned);
-        if let Some(other_node) = other.nodes.get(&dot) {
+            self.resolve_parent_across(other, primary.parent, primary.side, all_pruned);
+        let (fp, fs, moved, raw_ro, raw_val) = if let Some(other_node) = secondary {
             let (p_b, s_b, moved_b) =
                 self.resolve_parent_across(other, other_node.parent, other_node.side, all_pruned);
             let (fp, fs) = choose_parent_edge((p_a, s_a), (p_b, s_b), all_pruned);
-            if moved_a || moved_b {
-                all_cleared_ro.insert_dot(dot);
-            }
-            let ro_cleared = fs == Side::Left
-                || all_cleared_ro.contains(dot)
-                || moved_a
-                || moved_b
-                || fp != self_node.parent
-                || fp != other_node.parent;
-            let right_origin = if ro_cleared {
-                None
-            } else if self_node.right_origin == other_node.right_origin {
-                self_node.right_origin
+            let ro = if primary.right_origin == other_node.right_origin {
+                primary.right_origin
             } else {
-                self_node.right_origin.min(other_node.right_origin)
+                primary.right_origin.min(other_node.right_origin)
             };
-            let value = if all_deleted.contains(dot) {
-                None
-            } else if other_node.value > self_node.value {
-                other_node.value.clone()
+            let val = if other_node.value > primary.value {
+                &other_node.value
             } else {
-                self_node.value.clone()
+                &primary.value
             };
-            FugueNode {
-                parent: fp,
-                side: fs,
-                right_origin,
-                value,
-            }
+            let changed_parent = fp != primary.parent || fp != other_node.parent;
+            (fp, fs, moved_a || moved_b || changed_parent, ro, val)
         } else {
-            if moved_a {
-                all_cleared_ro.insert_dot(dot);
-            }
-            FugueNode {
-                parent: p_a,
-                side: s_a,
-                right_origin: if s_a == Side::Left || all_cleared_ro.contains(dot) || moved_a {
-                    None
-                } else {
-                    self_node.right_origin
-                },
-                value: if all_deleted.contains(dot) {
-                    None
-                } else {
-                    self_node.value.clone()
-                },
-            }
+            (p_a, s_a, moved_a, primary.right_origin, &primary.value)
+        };
+        if moved {
+            all_cleared_ro.insert_dot(dot);
+        }
+        FugueNode {
+            parent: fp,
+            side: fs,
+            right_origin: if fs == Side::Left || all_cleared_ro.contains(dot) || moved {
+                None
+            } else {
+                raw_ro
+            },
+            value: if all_deleted.contains(dot) {
+                None
+            } else {
+                raw_val.clone()
+            },
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn join_with_pruned(&mut self, other: &Self) {
         let all_pruned = self.pruned.union(&other.pruned);
         let all_deleted = self.deleted.union(&other.deleted).union(&all_pruned);
         let mut all_cleared_ro = self.cleared_ro.union(&other.cleared_ro);
         let all_ctx = self.ctx.union(&other.ctx).union(&all_pruned);
 
-        let mut new_nodes: OrderedMap<Dot, FugueNode<T>> = OrderedMap::new();
-
-        for (&dot, self_node) in &self.nodes {
-            if all_pruned.contains(dot) {
-                continue;
-            }
-            let merged = self.merge_single_node(
-                other,
-                dot,
-                self_node,
-                &all_pruned,
-                &all_deleted,
-                &mut all_cleared_ro,
-            );
-            new_nodes.insert(dot, merged);
-        }
-
-        for (&dot, other_node) in &other.nodes {
-            if all_pruned.contains(dot) || new_nodes.contains_key(&dot) {
-                continue;
-            }
-            let (fp, fs, moved) =
-                self.resolve_parent_across(other, other_node.parent, other_node.side, &all_pruned);
-            if moved {
-                all_cleared_ro.insert_dot(dot);
-            }
-            new_nodes.insert(
-                dot,
-                FugueNode {
-                    parent: fp,
-                    side: fs,
-                    right_origin: if fs == Side::Left || all_cleared_ro.contains(dot) || moved {
-                        None
+        #[cfg(target_arch = "wasm32")]
+        let new_nodes = {
+            let a = self.nodes.as_slice();
+            let b = other.nodes.as_slice();
+            let mut raw = Vec::new();
+            let (mut ia, mut ib) = (0, 0);
+            while ia < a.len() || ib < b.len() {
+                let (dot, primary, secondary) =
+                    if ib >= b.len() || (ia < a.len() && a[ia].0 < b[ib].0) {
+                        let r = (a[ia].0, &a[ia].1, None);
+                        ia += 1;
+                        r
+                    } else if ia >= a.len() || b[ib].0 < a[ia].0 {
+                        let r = (b[ib].0, &b[ib].1, None);
+                        ib += 1;
+                        r
                     } else {
-                        other_node.right_origin
-                    },
-                    value: if all_deleted.contains(dot) {
-                        None
-                    } else {
-                        other_node.value.clone()
-                    },
-                },
-            );
-        }
+                        let r = (a[ia].0, &a[ia].1, Some(&b[ib].1));
+                        ia += 1;
+                        ib += 1;
+                        r
+                    };
+                if all_pruned.contains(dot) {
+                    continue;
+                }
+                let merged = self.merge_single_node(
+                    other,
+                    dot,
+                    primary,
+                    secondary,
+                    &all_pruned,
+                    &all_deleted,
+                    &mut all_cleared_ro,
+                );
+                raw.push((dot, merged));
+            }
+            OrderedMap::from_sorted_unique(raw)
+        };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let new_nodes = {
+            let mut map: OrderedMap<Dot, FugueNode<T>> = OrderedMap::new();
+            for (&dot, self_node) in &self.nodes {
+                if all_pruned.contains(dot) {
+                    continue;
+                }
+                let merged = self.merge_single_node(
+                    other,
+                    dot,
+                    self_node,
+                    other.nodes.get(&dot),
+                    &all_pruned,
+                    &all_deleted,
+                    &mut all_cleared_ro,
+                );
+                map.insert(dot, merged);
+            }
+            for (&dot, other_node) in &other.nodes {
+                if all_pruned.contains(dot) || map.contains_key(&dot) {
+                    continue;
+                }
+                let merged = self.merge_single_node(
+                    other,
+                    dot,
+                    other_node,
+                    None,
+                    &all_pruned,
+                    &all_deleted,
+                    &mut all_cleared_ro,
+                );
+                map.insert(dot, merged);
+            }
+            map
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
         let changed = new_nodes != self.nodes
             || all_ctx != self.ctx
             || all_deleted != self.deleted
             || all_pruned != self.pruned
             || all_cleared_ro != self.cleared_ro;
+        #[cfg(target_arch = "wasm32")]
+        let changed = true;
 
         self.nodes = new_nodes;
         self.ctx = all_ctx;
@@ -1137,56 +1465,59 @@ impl<T: Ord + Clone> JoinSemilattice for Fugue<T> {
             return;
         }
 
-        if other.nodes.is_empty()
-            && other.pruned.is_empty()
-            && other.cleared_ro.is_subset_of(&self.cleared_ro)
-            && other.ctx.is_subset_of(&self.ctx)
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            if !self.deleted.join_changed(&other.deleted) {
+            if other.nodes.is_empty()
+                && other.pruned.is_empty()
+                && other.cleared_ro.is_subset_of(&self.cleared_ro)
+                && other.ctx.is_subset_of(&self.ctx)
+            {
+                if !self.deleted.join_changed(&other.deleted) {
+                    return;
+                }
+                let mut stripped_any = false;
+                for (&dot, node) in &mut self.nodes {
+                    if node.value.is_some() && other.deleted.contains(dot) {
+                        node.value = None;
+                        stripped_any = true;
+                    }
+                }
+                if stripped_any {
+                    self.visible.retain(|dot| !other.deleted.contains(*dot));
+                }
                 return;
             }
-            let mut stripped_any = false;
-            for (&dot, node) in &mut self.nodes {
-                if node.value.is_some() && other.deleted.contains(dot) {
-                    node.value = None;
-                    stripped_any = true;
-                }
-            }
-            if stripped_any {
-                self.visible.retain(|dot| !other.deleted.contains(*dot));
-            }
-            return;
-        }
 
-        if other.pruned.is_subset_of(&self.pruned)
-            && other.cleared_ro.is_subset_of(&self.cleared_ro)
-            && other.nodes.iter().all(|(&d, n)| {
-                !self.pruned.contains(d) && n.parent.is_none_or(|p| !self.pruned.contains(p))
-            })
-        {
-            self.join_fast_unpruned(other);
-            return;
+            if other.pruned.is_subset_of(&self.pruned)
+                && other.cleared_ro.is_subset_of(&self.cleared_ro)
+                && other.nodes.iter().all(|(&d, n)| {
+                    !self.pruned.contains(d) && n.parent.is_none_or(|p| !self.pruned.contains(p))
+                })
+            {
+                self.join_fast_unpruned(other);
+                return;
+            }
         }
 
         self.join_with_pruned(other);
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn choose_parent_edge(
     a: (Option<Dot>, Side),
     b: (Option<Dot>, Side),
     all_pruned: &CausalContext,
 ) -> (Option<Dot>, Side) {
-    if a == b {
-        return a;
-    }
     let a_pruned = a.0.is_some_and(|p| all_pruned.contains(p));
     let b_pruned = b.0.is_some_and(|p| all_pruned.contains(p));
-    match (a_pruned, b_pruned) {
-        (false, true) => a,
-        (true, false) => b,
-        _ => a.max(b),
+    if !a_pruned && b_pruned {
+        return a;
     }
+    if a_pruned && !b_pruned {
+        return b;
+    }
+    if a >= b { a } else { b }
 }
 
 impl<T: Ord + Clone> DeltaCrdt for Fugue<T> {
@@ -1202,36 +1533,34 @@ impl<T: Ord + Clone> DeltaCrdt for Fugue<T> {
     }
 
     fn delta_since(&self, peer: &Self::Digest) -> Self {
-        let mut delta_nodes = OrderedMap::new();
-        let mut delta_ctx = self.pruned.difference(&peer.pruned);
+        let mut raw_nodes = Vec::new();
         for (&dot, node) in &self.nodes {
             if !peer.ctx.contains(dot) {
-                delta_nodes.insert(dot, node.clone());
-                delta_ctx.insert_dot(dot);
+                raw_nodes.push((dot, node.clone()));
             }
         }
         let delta_pruned = self.pruned.difference(&peer.pruned);
-        let delta_deleted = self.deleted.difference(&peer.deleted).union(&delta_pruned);
+        let delta_ctx = self.ctx.difference(&peer.ctx).union(&delta_pruned);
+        let delta_deleted = self
+            .deleted
+            .difference(&peer.deleted)
+            .union(&self.deleted.intersect(&delta_ctx));
         let delta_cleared_ro = self.cleared_ro.difference(&peer.cleared_ro);
 
-        let mut delta = Self {
-            nodes: delta_nodes,
-            ctx: delta_ctx,
-            deleted: delta_deleted,
-            pruned: delta_pruned,
-            cleared_ro: delta_cleared_ro,
-            visible: Vec::new(),
-        };
-        if !delta.nodes.is_empty() {
-            delta.rebuild_visible();
-        }
-        delta
+        Self::from_raw_parts(
+            raw_nodes,
+            delta_ctx,
+            delta_deleted,
+            delta_pruned,
+            delta_cleared_ro,
+        )
     }
 }
 
 impl<T: WireAtom> WireEncode for Fugue<T> {
     const WIRE_TAG: WireTag = WireTag::Fugue;
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn encode_body(&self, w: &mut WireWriter) -> Result<(), WireError> {
         self.ctx.encode_body(w)?;
         self.deleted.encode_body(w)?;
@@ -1240,21 +1569,9 @@ impl<T: WireAtom> WireEncode for Fugue<T> {
         w.write_usize(self.nodes.len())?;
         for (&dot, node) in &self.nodes {
             w.write_dot(dot)?;
-            match node.parent {
-                None => w.write_u8(0)?,
-                Some(p) => {
-                    w.write_u8(1)?;
-                    w.write_dot(p)?;
-                }
-            }
+            write_opt_dot(w, node.parent)?;
             w.write_u8(node.side as u8)?;
-            match node.right_origin {
-                None => w.write_u8(0)?,
-                Some(ro) => {
-                    w.write_u8(1)?;
-                    w.write_dot(ro)?;
-                }
-            }
+            write_opt_dot(w, node.right_origin)?;
             match &node.value {
                 None => w.write_u8(0)?,
                 Some(val) => {
@@ -1267,21 +1584,48 @@ impl<T: WireAtom> WireEncode for Fugue<T> {
     }
 }
 
-impl<T: WireAtom> WireDecode for Fugue<T> {
-    fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let ctx = CausalContext::decode_body(r)?;
-        let deleted = CausalContext::decode_body(r)?;
-        let pruned = CausalContext::decode_body(r)?;
-        let cleared_ro = CausalContext::decode_body(r)?;
-
-        if !pruned.is_subset_of(&ctx) || !pruned.is_subset_of(&deleted) {
-            return Err(WireError::InvalidData);
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn write_opt_dot(w: &mut WireWriter, dot: Option<Dot>) -> Result<(), WireError> {
+    match dot {
+        None => w.write_u8(0),
+        Some(d) => {
+            w.write_u8(1)?;
+            w.write_dot(d)
         }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn read_opt_dot(r: &mut WireReader<'_>, self_dot: Dot) -> Result<Option<Dot>, WireError> {
+    match r.read_u8()? {
+        0 => Ok(None),
+        1 => {
+            let d = r.read_dot()?;
+            if d == self_dot {
+                return Err(WireError::InvalidData);
+            }
+            Ok(Some(d))
+        }
+        _ => Err(WireError::InvalidData),
+    }
+}
+
+impl<T: WireAtom> WireDecode for Fugue<T> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let FugueDigest {
+            ctx,
+            deleted,
+            pruned,
+            cleared_ro,
+        } = FugueDigest::decode_body(r)?;
 
         // Minimum per node: dot(2) + parent_flag(1) + side(1) + ro_flag(1) + val_flag(1) = 6 bytes.
         let node_count = r.read_len(6)?;
+        if ctx.difference(&pruned).dot_count() != u64::try_from(node_count).ok() {
+            return Err(WireError::InvalidData);
+        }
         let mut raw_nodes: Vec<(Dot, FugueNode<T>)> = Vec::with_capacity(node_count);
-        let mut seen_nodes = CausalContext::new();
 
         for _ in 0..node_count {
             let dot = r.read_dot()?;
@@ -1293,48 +1637,21 @@ impl<T: WireAtom> WireDecode for Fugue<T> {
             if pruned.contains(dot) || !ctx.contains(dot) {
                 return Err(WireError::InvalidData);
             }
-            seen_nodes.insert_dot(dot);
 
-            let parent = match r.read_u8()? {
-                0 => None,
-                1 => {
-                    let p = r.read_dot()?;
-                    if p == dot {
-                        return Err(WireError::InvalidData);
-                    }
-                    Some(p)
-                }
-                _ => return Err(WireError::InvalidData),
-            };
+            let parent = read_opt_dot(r, dot)?;
             let side = Side::from_u8(r.read_u8()?)?;
-            let right_origin = match r.read_u8()? {
-                0 => None,
-                1 => {
-                    if side == Side::Left || cleared_ro.contains(dot) {
-                        return Err(WireError::InvalidData);
-                    }
-                    let ro = r.read_dot()?;
-                    if ro == dot {
-                        return Err(WireError::InvalidData);
-                    }
-                    Some(ro)
-                }
-                _ => return Err(WireError::InvalidData),
-            };
-            let value = match r.read_u8()? {
-                0 => {
-                    if !deleted.contains(dot) {
-                        return Err(WireError::InvalidData);
-                    }
-                    None
-                }
-                1 => {
-                    if deleted.contains(dot) {
-                        return Err(WireError::InvalidData);
-                    }
-                    Some(T::decode_atom(r)?)
-                }
-                _ => return Err(WireError::InvalidData),
+            let right_origin = read_opt_dot(r, dot)?;
+            if right_origin.is_some() && (side == Side::Left || cleared_ro.contains(dot)) {
+                return Err(WireError::InvalidData);
+            }
+            let has_val = r.read_u8()?;
+            if has_val > 1 || (has_val == 0) != deleted.contains(dot) {
+                return Err(WireError::InvalidData);
+            }
+            let value = if has_val == 1 {
+                Some(T::decode_atom(r)?)
+            } else {
+                None
             };
 
             raw_nodes.push((
@@ -1348,19 +1665,8 @@ impl<T: WireAtom> WireDecode for Fugue<T> {
             ));
         }
 
-        if seen_nodes.union(&pruned) != ctx {
-            return Err(WireError::InvalidData);
-        }
-
-        let mut fugue = Self {
-            nodes: OrderedMap::from_sorted_unique(raw_nodes),
-            ctx,
-            deleted,
-            pruned,
-            cleared_ro,
-            visible: Vec::new(),
-        };
-        fugue.rebuild_visible();
-        Ok(fugue)
+        Ok(Self::from_raw_parts(
+            raw_nodes, ctx, deleted, pruned, cleared_ro,
+        ))
     }
 }

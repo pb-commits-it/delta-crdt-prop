@@ -36,8 +36,7 @@ impl WireEncode for StabilityReport {
 impl WireDecode for StabilityReport {
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         let replica = r.read_u64()?;
-        let ctx = CausalContext::decode_body(r)?;
-        let deleted = CausalContext::decode_body(r)?;
+        let (ctx, deleted) = CausalContext::decode_pair(r)?;
         Ok(Self {
             replica,
             ctx,
@@ -58,13 +57,12 @@ impl StabilityTracker {
     ///
     /// Duplicate replica IDs are deduplicated and stored in ascending order.
     pub fn new(peers: impl IntoIterator<Item = ReplicaId>) -> Self {
-        let mut ids: Vec<ReplicaId> = peers.into_iter().collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let rows = ids
-            .into_iter()
-            .map(|r| (r, CausalContext::new(), CausalContext::new()))
-            .collect();
+        let mut rows: Vec<(ReplicaId, CausalContext, CausalContext)> = Vec::new();
+        for peer in peers {
+            if let Err(idx) = rows.binary_search_by_key(&peer, |&(r, _, _)| r) {
+                rows.insert(idx, (peer, CausalContext::new(), CausalContext::new()));
+            }
+        }
         Self { rows }
     }
 
@@ -136,22 +134,33 @@ impl StabilityTracker {
             .all(|(peer, peer_ctx, _)| local_ctx.contains_replica_subset(*peer, peer_ctx))
     }
 
+    fn fold_rows(&self, include_deleted: bool) -> CausalContext {
+        let mut iter = self.rows.iter();
+        let Some((_, first_ctx, first_del)) = iter.next() else {
+            return CausalContext::new();
+        };
+        let mut acc = if include_deleted {
+            first_ctx.intersect(first_del)
+        } else {
+            first_ctx.clone()
+        };
+        for (_, ctx, del) in iter {
+            if acc.is_empty() {
+                break;
+            }
+            acc = acc.intersect(ctx);
+            if include_deleted {
+                acc = acc.intersect(del);
+            }
+        }
+        acc
+    }
+
     /// Returns `ctx_stable_1`: dots whose structural insertion has been observed
     /// by every peer in the cluster (`⋂_q report_q.ctx`).
     #[must_use]
     pub fn ctx_stable_1(&self) -> CausalContext {
-        let mut iter = self.rows.iter();
-        let Some((_, first_ctx, _)) = iter.next() else {
-            return CausalContext::new();
-        };
-        let mut acc = first_ctx.clone();
-        for (_, ctx, _) in iter {
-            acc = acc.intersect(ctx);
-            if acc.is_empty() {
-                break;
-            }
-        }
-        acc
+        self.fold_rows(false)
     }
 
     /// Returns `ctx_stable_2`: dots that are `ctx_stable_1` AND for which
@@ -161,7 +170,7 @@ impl StabilityTracker {
         if !self.all_reports_absorbed(local_ctx) {
             return CausalContext::new();
         }
-        self.ctx_stable_1().intersect(local_ctx)
+        self.fold_rows(false).intersect(local_ctx)
     }
 
     /// Returns `del_stable_2`: dots whose insertion AND deletion have been
@@ -174,17 +183,6 @@ impl StabilityTracker {
         if !self.all_reports_absorbed(local_ctx) {
             return CausalContext::new();
         }
-        let mut iter = self.rows.iter();
-        let Some((_, first_ctx, first_del)) = iter.next() else {
-            return CausalContext::new();
-        };
-        let mut acc = first_ctx.intersect(first_del).intersect(local_ctx);
-        for (_, ctx, del) in iter {
-            if acc.is_empty() {
-                break;
-            }
-            acc = acc.intersect(ctx).intersect(del);
-        }
-        acc
+        self.fold_rows(true).intersect(local_ctx)
     }
 }

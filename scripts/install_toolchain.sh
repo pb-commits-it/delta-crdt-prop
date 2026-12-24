@@ -15,6 +15,10 @@ CARGO_AUDIT_URL="https://github.com/rustsec/rustsec/releases/download/cargo-audi
 CARGO_AUDIT_TAR_SHA="4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
 CARGO_AUDIT_BIN_SHA="ae133cc7bdfc6d61d1f9d000da3259423f1a232e6275e9ade45b4b4c67207b64"
 
+WASM_OPT_URL="https://github.com/WebAssembly/binaryen/releases/download/version_130/binaryen-version_130-x86_64-linux.tar.gz"
+WASM_OPT_TAR_SHA="0a18362361ad05465118cd8eeb72edaeec89de6894bc283576ef4e07aa3babcc"
+WASM_OPT_BIN_SHA="052fe3ae03ba9c566f9d0273cc94d943258bc20a92a0d25f148b55c1caf43558"
+
 CLEANUP_DIRS=()
 cleanup() {
   for d in "${CLEANUP_DIRS[@]:-}"; do
@@ -79,13 +83,41 @@ install_cargo_audit() {
   mv -f "${tmp}/cargo-audit" "${bin}"
 }
 
+install_wasm_opt() {
+  if command -v wasm-opt >/dev/null 2>&1; then
+    return 0
+  fi
+  local bin="${BIN_DIR}/wasm-opt"
+  if bin_hash_matches "${bin}" "${WASM_OPT_BIN_SHA}"; then
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp -d)"
+  CLEANUP_DIRS+=("${tmp}")
+  download_verified "${WASM_OPT_URL}" "${WASM_OPT_TAR_SHA}" "${tmp}/binaryen.tar.gz"
+  local member
+  member="$(tar -tzf "${tmp}/binaryen.tar.gz" | grep -E '(^|/)bin/wasm-opt$' | head -n 1)"
+  tar -xzf "${tmp}/binaryen.tar.gz" -O "${member}" > "${tmp}/wasm-opt"
+  chmod +x "${tmp}/wasm-opt"
+  bin_hash_matches "${tmp}/wasm-opt" "${WASM_OPT_BIN_SHA}"
+  mv -f "${tmp}/wasm-opt" "${bin}"
+}
+
 case "${MODE}" in
   security)
     install_gitleaks
     install_cargo_audit
     ;;
+  wasm)
+    install_wasm_opt
+    ;;
+  all)
+    install_gitleaks
+    install_cargo_audit
+    install_wasm_opt
+    ;;
   *)
-    echo "Usage: $0 [security]" >&2
+    echo "Usage: $0 [security|wasm|all]" >&2
     exit 2
     ;;
 esac

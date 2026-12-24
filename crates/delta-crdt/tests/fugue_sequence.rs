@@ -161,10 +161,15 @@ fn fugue_out_of_order_orphans_and_delete_before_insert() {
     p2.join(&d_del_b);
     p2.join(&d_c);
     assert_eq!(p2.to_text(), "");
-    // Crucial H2 invariant: delete(b) must NOT have put 'b' into p2.ctx!
+    // Crucial H2 invariant: delete(b) must NOT have put 'b' into p2.ctx,
+    // and the catch-up delta MUST wire-roundtrip cleanly even though 'b' is
+    // already in p2.deleted!
     let delta_for_p2 = p1.delta_since(&p2.digest());
     assert_eq!(p1.merged(&delta_for_p2), p1);
-    p2.join(&delta_for_p2);
+    let delta_wire = delta_for_p2.encode_to_vec().unwrap();
+    let delta_decoded = Fugue::<char>::decode_from_slice(&delta_wire).unwrap();
+    assert_eq!(delta_decoded, delta_for_p2);
+    p2.join(&delta_decoded);
     assert_eq!(p2, p1);
     assert_eq!(p2.to_text(), "ac");
 

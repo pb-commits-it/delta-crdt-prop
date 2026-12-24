@@ -113,6 +113,7 @@ impl WireWriter {
         self.buf
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn ensure_capacity(&self, extra: usize) -> Result<(), WireError> {
         let new_len = self
             .buf
@@ -125,7 +126,16 @@ impl WireWriter {
         Ok(())
     }
 
+    /// Creates a wire writer and writes the 6-byte `DCRD` v1 header with `tag`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn begin(tag: WireTag) -> Result<Self, WireError> {
+        let mut w = Self::new();
+        w.write_header(tag)?;
+        Ok(w)
+    }
+
     /// Writes the 6-byte `DCRD` v1 header with `tag`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn write_header(&mut self, tag: WireTag) -> Result<(), WireError> {
         self.ensure_capacity(6)?;
         self.buf.extend_from_slice(&WIRE_MAGIC);
@@ -135,6 +145,7 @@ impl WireWriter {
     }
 
     /// Writes a single byte.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn write_u8(&mut self, v: u8) -> Result<(), WireError> {
         self.ensure_capacity(1)?;
         self.buf.push(v);
@@ -142,23 +153,16 @@ impl WireWriter {
     }
 
     /// Writes `v` using minimal canonical unsigned LEB128.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn write_u64(&mut self, mut v: u64) -> Result<(), WireError> {
-        let mut tmp = [0u8; 10];
-        let mut n = 0usize;
         loop {
             let byte = (v & 0x7F) as u8;
             v >>= 7;
             if v == 0 {
-                tmp[n] = byte;
-                n += 1;
-                break;
+                return self.write_u8(byte);
             }
-            tmp[n] = byte | 0x80;
-            n += 1;
+            self.write_u8(byte | 0x80)?;
         }
-        self.ensure_capacity(n)?;
-        self.buf.extend_from_slice(&tmp[..n]);
-        Ok(())
     }
 
     /// Writes a signed 64-bit integer using `ZigZag` + LEB128.
@@ -177,6 +181,7 @@ impl WireWriter {
     }
 
     /// Writes a length-prefixed raw byte slice capped at [`MAX_STRING_BYTES`].
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), WireError> {
         if bytes.len() > MAX_STRING_BYTES {
             return Err(WireError::PayloadTooLarge);
@@ -199,6 +204,7 @@ impl WireWriter {
     }
 
     /// Writes a [`Dot`] as `(replica, seq)`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn write_dot(&mut self, dot: Dot) -> Result<(), WireError> {
         self.write_u64(dot.replica())?;
         self.write_u64(dot.seq())
@@ -234,7 +240,16 @@ impl<'a> WireReader<'a> {
         }
     }
 
+    /// Creates a reader over `buf` and validates the 6-byte `DCRD` v1 header.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn begin(buf: &'a [u8], expected: WireTag) -> Result<Self, WireError> {
+        let mut r = Self::new(buf)?;
+        r.read_header(expected)?;
+        Ok(r)
+    }
+
     /// Reads and validates the 6-byte `DCRD` v1 header against `expected`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn read_header(&mut self, expected: WireTag) -> Result<(), WireError> {
         let head = self.take_slice(6)?;
         if head[0..4] != WIRE_MAGIC {
@@ -264,12 +279,14 @@ impl<'a> WireReader<'a> {
     }
 
     /// Reads a single byte.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn read_u8(&mut self) -> Result<u8, WireError> {
         let b = self.take_slice(1)?;
         Ok(b[0])
     }
 
     /// Reads a minimal canonical unsigned LEB128 `u64`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn read_u64(&mut self) -> Result<u64, WireError> {
         let mut out: u64 = 0;
         let mut shift: u32 = 0;
@@ -307,6 +324,7 @@ impl<'a> WireReader<'a> {
 
     /// Reads a collection length and verifies both [`MAX_COLLECTION_LEN`] and
     /// that at least `len * min_bytes_per_item` bytes remain in the buffer.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn read_len(&mut self, min_bytes_per_item: usize) -> Result<usize, WireError> {
         let raw = self.read_u64()?;
         let len = usize::try_from(raw).map_err(|_| WireError::CollectionTooLarge)?;
@@ -325,6 +343,7 @@ impl<'a> WireReader<'a> {
     }
 
     /// Reads a length-prefixed byte slice capped at `max_bytes`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn read_bytes(&mut self, max_bytes: usize) -> Result<&'a [u8], WireError> {
         let raw = self.read_u64()?;
         let len = usize::try_from(raw).map_err(|_| WireError::PayloadTooLarge)?;
@@ -348,6 +367,7 @@ impl<'a> WireReader<'a> {
     }
 
     /// Reads a [`Dot`], rejecting `seq == 0`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn read_dot(&mut self) -> Result<Dot, WireError> {
         let replica = self.read_u64()?;
         let seq = self.read_u64()?;
@@ -365,8 +385,7 @@ pub trait WireEncode {
 
     /// Encodes the complete wire message (header + body) into a byte vector.
     fn encode_to_vec(&self) -> Result<Vec<u8>, WireError> {
-        let mut w = WireWriter::new();
-        w.write_header(Self::WIRE_TAG)?;
+        let mut w = WireWriter::begin(Self::WIRE_TAG)?;
         self.encode_body(&mut w)?;
         Ok(w.into_bytes())
     }
@@ -379,8 +398,7 @@ pub trait WireDecode: WireEncode + Sized {
 
     /// Decodes a complete wire message, rejecting trailing bytes.
     fn decode_from_slice(bytes: &[u8]) -> Result<Self, WireError> {
-        let mut r = WireReader::new(bytes)?;
-        r.read_header(Self::WIRE_TAG)?;
+        let mut r = WireReader::begin(bytes, Self::WIRE_TAG)?;
         let value = Self::decode_body(&mut r)?;
         r.finish()?;
         Ok(value)

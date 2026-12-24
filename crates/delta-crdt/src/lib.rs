@@ -125,11 +125,23 @@ impl WireEncode for CausalDigest {
 
 impl WireDecode for CausalDigest {
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let ctx = CausalContext::decode_body(r)?;
-        let live = CausalContext::decode_body(r)?;
+        let (ctx, live) = CausalContext::decode_pair(r)?;
         if !live.is_subset_of(&ctx) {
             return Err(WireError::InvalidData);
         }
         Ok(Self { ctx, live })
     }
+}
+
+/// Shared minimal causal delta context computation for dot-store CRDTs:
+/// `c_δ = (c_A \ c_B) ∪ (live_B ∩ (c_A \ live_A))`.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(crate) fn compute_causal_delta_ctx(
+    self_ctx: &CausalContext,
+    self_live: &CausalContext,
+    peer: &CausalDigest,
+) -> CausalContext {
+    let retired_locally = self_ctx.difference(self_live);
+    let peer_deletes = peer.live.intersect(&retired_locally);
+    self_ctx.difference(&peer.ctx).union(&peer_deletes)
 }

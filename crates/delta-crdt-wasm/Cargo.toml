@@ -1,0 +1,17 @@
+[package]
+name = "delta-crdt-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Compact (<35 KB) zero-dependency WebAssembly C-ABI bindings for delta-crdt."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+delta-crdt = { path = "../delta-crdt", default-features = false }
+
+[lints]
+workspace = true

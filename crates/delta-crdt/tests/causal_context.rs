@@ -14,11 +14,9 @@ fn dot(r: ReplicaId, s: u64) -> Dot {
 /// Naive oracle representing a dot set explicitly for small sequence ranges.
 fn to_oracle(ctx: &CausalContext) -> BTreeSet<(ReplicaId, u64)> {
     let mut out = BTreeSet::new();
-    for (r, intervals) in ctx.iter_intervals() {
-        for &(lo, hi) in intervals {
-            for s in lo..=hi {
-                out.insert((r, s));
-            }
+    for &(r, lo, hi) in ctx.ranges() {
+        for s in lo..=hi {
+            out.insert((r, s));
         }
     }
     out
