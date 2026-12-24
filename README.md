@@ -141,7 +141,7 @@ The worst-case-bounded algorithms (order-maintenance rebuild, worklist GC, memoi
 
 Command: `./target/release/delta-crdt-sim chaos-proof --peers 8 --ops 500000 --seed 202612230030` (1-min load `19.8`, elapsed `2.845 s`, `175,718 ops/s`):
 
-- **Chaos injected:** `567,662` canonical wire packets sent (`39.2 MB` total), `268,051` delivered, `334,696` dropped (rotating 2-way, 3-way, and asymmetric-ring partitions across `200` epochs + `20%` probabilistic loss), `35,085` duplicated (`15%`), `223,571` out-of-order delayed (`0..=24` ticks), `335` decentralized `delta_since` rounds, `2,696` `compact_tombstones` GC runs. Stability reports are accepted only from their own sender (`observe_from`).
+- **Chaos injected:** `567,662` canonical wire packets sent (`39.3 MB` total), `268,051` delivered, `334,696` dropped (rotating 2-way, 3-way, and asymmetric-ring partitions across `200` epochs + `20%` probabilistic loss), `35,085` duplicated (`15%`), `223,571` out-of-order delayed (`0..=24` ticks), `335` decentralized `delta_since` rounds, `2,696` `compact_tombstones` GC runs. Stability reports are accepted only from their own sender (`observe_from`).
 - **Post-heal convergence:** `100%` bit-identical across all 8 peers (`PartialEq`, canonical wire bytes, and FIPS 180-4 SHA-256 digest); the digests are identical to the pre-hardening build:
 
 | CRDT | Ops | Final Live | Peak Tombstones | Final Tombstones | Max Context Intervals | Converged Wire Size | Converged SHA-256 (prefix) |
