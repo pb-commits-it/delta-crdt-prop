@@ -276,6 +276,45 @@ test("growing one document until the heap budget engages never traps", async () 
   g.free();
 });
 
+test("a document grown to the local limit syncs to a fresh peer in chunks", async () => {
+  const rt = await loadRuntime();
+  const peerRt = await loadRuntime();
+  const a = rt.createFugueText();
+  const b = peerRt.createFugueText();
+  try {
+    // Grow until the local-edit budget refuses.
+    for (let i = 0; i < 40; i++) {
+      try {
+        a.insertText(1n, a.len(), "x".repeat(20_000));
+      } catch (err) {
+        assert.ok(
+          err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+          `unexpected ${String(err)}`,
+        );
+        break;
+      }
+    }
+    assert.ok(a.len() >= 100_000, `grew only to ${a.len()}`);
+    assert.ok(a.encode().byteLength > MAX_INPUT_BYTES, "full state must exceed one message");
+    let rounds = 0;
+    for (;;) {
+      const { delta, complete } = a.deltaSinceChunk(b.digest(), 5_000);
+      assert.ok(delta.byteLength <= MAX_INPUT_BYTES);
+      b.applyDelta(delta);
+      rounds++;
+      if (complete) break;
+      assert.ok(rounds < 1_000);
+    }
+    assert.ok(rounds >= 2);
+    assert.equal(b.len(), a.len());
+    assert.deepEqual(b.encode(), a.encode());
+    assert.equal(rt.isDead || peerRt.isDead, false);
+  } finally {
+    a.free();
+    b.free();
+  }
+});
+
 test("a trapped instance is reported dead instead of failing silently", async () => {
   const bytes = await readFile(WASM_PATH);
   const original = WebAssembly.instantiate;

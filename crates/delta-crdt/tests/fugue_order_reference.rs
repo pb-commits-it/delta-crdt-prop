@@ -403,3 +403,59 @@ fn same_dot_structure_collision_joins_commutatively() {
     assert_eq!(xy.to_vec(), yx.to_vec());
     assert_eq!(xy.merged(&xy), xy);
 }
+
+/// Chunked anti-entropy reaches exactly the state an unbounded delta reaches.
+#[test]
+fn bounded_delta_chunks_converge_like_one_delta() {
+    use delta_crdt::{DeltaCrdt, JoinSemilattice, LwwMap};
+    let mut rng = Rng(0x00C4_0000_5EED);
+    for trial in 0..40usize {
+        let mut a = Fugue::<char>::new();
+        let mut b = Fugue::<char>::new();
+        let mut ma = LwwMap::<u8, u8>::new();
+        let mut mb = LwwMap::<u8, u8>::new();
+        for _ in 0..300 {
+            let (doc, map, rep) = if rng.below(2) == 0 {
+                (&mut a, &mut ma, 1)
+            } else {
+                (&mut b, &mut mb, 2)
+            };
+            if doc.is_empty() || rng.below(4) != 0 {
+                let idx = rng.below(doc.len() as u64 + 1) as usize;
+                let _ = doc.insert(rep, idx, 'q').unwrap();
+            } else {
+                let idx = rng.below(doc.len() as u64) as usize;
+                let _ = doc.delete(idx).unwrap();
+            }
+            let key = rng.below(40) as u8;
+            if rng.below(5) == 0 {
+                let _ = map.remove(&key);
+            } else {
+                let _ = map.put(rep, key, rng.below(9) as u8, rng.below(5)).unwrap();
+            }
+        }
+        let want_doc = b.merged(&a);
+        let want_map = mb.merged(&ma);
+        let chunk = 1 + trial % 7;
+        let (mut rounds, mut done) = (0, false);
+        while !done {
+            let (delta, complete) = a.delta_since_bounded(&b.digest(), chunk);
+            let delta = Fugue::<char>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap();
+            b.join(&delta);
+            done = complete;
+            rounds += 1;
+            assert!(rounds < 10_000);
+        }
+        let mut done = false;
+        while !done {
+            let (delta, complete) = ma.delta_since_bounded(&mb.digest(), chunk);
+            let delta =
+                LwwMap::<u8, u8>::decode_from_slice(&delta.encode_to_vec().unwrap()).unwrap();
+            mb.join(&delta);
+            done = complete;
+        }
+        assert_eq!(b, want_doc, "trial {trial}: chunked Fugue sync diverged");
+        assert_eq!(b.to_vec(), want_doc.to_vec());
+        assert_eq!(mb, want_map, "trial {trial}: chunked LwwMap sync diverged");
+    }
+}

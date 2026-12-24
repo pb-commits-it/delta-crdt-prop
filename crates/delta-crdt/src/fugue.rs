@@ -847,6 +847,53 @@ impl<T: Ord + Clone> Fugue<T> {
         })
     }
 
+    /// Like [`DeltaCrdt::delta_since`], but carries at most `max_nodes`
+    /// structural nodes, returning `(delta, complete)`.
+    ///
+    /// Every chunk is a valid sub-state (`δ ⊑ self`); applying it and asking
+    /// again with the peer's new digest yields the next chunk, so a large
+    /// state can reach a peer in messages of bounded size. `complete` is
+    /// `false` while nodes remain. Context differences (`deleted`, `pruned`,
+    /// `cleared_ro`) are interval-compressed and sent whole in every chunk.
+    pub fn delta_since_bounded(&self, peer: &FugueDigest, max_nodes: usize) -> (Self, bool) {
+        let delta_cleared_ro = self.cleared_ro.difference(&peer.cleared_ro);
+        let mut raw_nodes = Vec::new();
+        let mut sent = Vec::new();
+        let mut complete = true;
+        for (&dot, node) in &self.nodes {
+            // Unseen nodes, plus nodes the peer reports stranded when the
+            // local copy can re-attach them.
+            let wanted =
+                !peer.ctx.contains(dot) || (peer.orphans.contains(dot) && !self.is_stranded(node));
+            if !wanted {
+                continue;
+            }
+            if raw_nodes.len() >= max_nodes {
+                complete = false;
+                break;
+            }
+            raw_nodes.push((dot, node.clone()));
+            sent.push(dot);
+        }
+        let delta_pruned = self.pruned.difference(&peer.pruned);
+        // `ctx \ peer.ctx` is exactly the unseen nodes plus unseen pruned dots.
+        let delta_ctx = CausalContext::from_sorted_dots(&sent)
+            .unwrap_or_default()
+            .union(&delta_pruned);
+        let delta_deleted = self
+            .deleted
+            .difference(&peer.deleted)
+            .union(&self.deleted.intersect(&delta_ctx));
+        let delta = Self::from_raw_parts(
+            raw_nodes,
+            delta_ctx,
+            delta_deleted,
+            delta_pruned,
+            delta_cleared_ro,
+        );
+        (delta, complete)
+    }
+
     /// Inserts `values` as one contiguous run at visible position `index` on
     /// behalf of `replica`, returning one combined delta.
     ///
@@ -1520,36 +1567,7 @@ impl<T: Ord + Clone> DeltaCrdt for Fugue<T> {
     /// never attach that child on its own; the re-sent structure, merged with
     /// its copy, re-attaches it.
     fn delta_since(&self, peer: &Self::Digest) -> Self {
-        let delta_cleared_ro = self.cleared_ro.difference(&peer.cleared_ro);
-        let mut raw_nodes = Vec::new();
-        let mut resent = Vec::new();
-        for (&dot, node) in &self.nodes {
-            if !peer.ctx.contains(dot) {
-                raw_nodes.push((dot, node.clone()));
-            } else if peer.orphans.contains(dot) && !self.is_stranded(node) {
-                raw_nodes.push((dot, node.clone()));
-                resent.push(dot);
-            }
-        }
-        let resent = CausalContext::from_sorted_dots(&resent).unwrap_or_default();
-        let delta_pruned = self.pruned.difference(&peer.pruned);
-        let delta_ctx = self
-            .ctx
-            .difference(&peer.ctx)
-            .union(&delta_pruned)
-            .union(&resent);
-        let delta_deleted = self
-            .deleted
-            .difference(&peer.deleted)
-            .union(&self.deleted.intersect(&delta_ctx));
-
-        Self::from_raw_parts(
-            raw_nodes,
-            delta_ctx,
-            delta_deleted,
-            delta_pruned,
-            delta_cleared_ro,
-        )
+        self.delta_since_bounded(peer, usize::MAX).0
     }
 }
 

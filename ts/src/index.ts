@@ -359,6 +359,34 @@ abstract class BaseCrdtHandle {
     return this.rt.copyResult();
   }
 
+  /**
+   * Bounded anti-entropy: a delta carrying at most `maxItems` nodes (text) or
+   * values (sets / maps) that the peer lacks. Apply it on the peer, then call
+   * again with the peer's new digest until `complete` is `true`. Use this to
+   * sync states whose full delta would exceed the 1 MiB input cap, or when
+   * the heap budget refuses an unbounded `deltaSince`.
+   */
+  deltaSinceChunk(
+    peerDigest: Uint8Array,
+    maxItems: number,
+  ): { delta: Uint8Array; complete: boolean } {
+    const max = assertU32(maxItems, "maxItems");
+    if (max === 0) {
+      throw new RangeError("maxItems must be at least 1");
+    }
+    const len = this.rt.stageInput(peerDigest);
+    const rc = this.rt.call(
+      OP.DeltaSince,
+      this.handle,
+      len,
+      max,
+      0n,
+      0n,
+      "deltaSinceChunk",
+    );
+    return { delta: this.rt.copyResult(), complete: rc === 0 };
+  }
+
   len(): number {
     return this.rt.call(OP.Len, this.handle, 0, 0, 0n, 0n, "len");
   }

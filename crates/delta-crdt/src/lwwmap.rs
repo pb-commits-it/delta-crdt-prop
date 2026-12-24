@@ -249,6 +249,52 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         }
     }
 
+    /// Like [`DeltaCrdt::delta_since`], but carries at most `max_values`
+    /// `(dot, value)` entries, returning `(delta, complete)`.
+    ///
+    /// Live dots left out of a chunk are also left out of its context, so the
+    /// peer never mistakes them for removals; applying the chunk and asking
+    /// again with the peer's new digest yields the next chunk.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn delta_since_bounded(&self, peer: &CausalDigest, max_values: usize) -> (Self, bool) {
+        let my_live = self.live_context();
+        let mut raw_entries = Vec::new();
+        let mut included: Vec<Dot> = Vec::new();
+        let mut complete = true;
+        for (key, vals) in &self.entries {
+            let mut unseen: DotValues<V> = Vec::new();
+            for (d, lv) in vals {
+                if peer.ctx.contains(*d) {
+                    continue;
+                }
+                if included.len() >= max_values {
+                    complete = false;
+                    break;
+                }
+                unseen.push((*d, lv.clone()));
+                included.push(*d);
+            }
+            if !unseen.is_empty() {
+                raw_entries.push((key.clone(), unseen));
+            }
+            if !complete {
+                break;
+            }
+        }
+        let mut delta_ctx = crate::compute_causal_delta_ctx(&self.ctx, &my_live, peer);
+        if !complete {
+            let excluded = my_live
+                .difference(&peer.ctx)
+                .difference(&CausalContext::from_dot_set(included));
+            delta_ctx = delta_ctx.difference(&excluded);
+        }
+        let delta = Self {
+            entries: OrderedMap::from_sorted_unique(raw_entries),
+            ctx: delta_ctx,
+        };
+        (delta, complete)
+    }
+
     /// Computes a sound delta given only a peer's observed [`CausalContext`].
     #[must_use]
     pub fn delta_since_context(&self, peer_ctx: &CausalContext) -> Self {
@@ -377,26 +423,7 @@ impl<K: Ord + Clone, V: Ord + Clone> DeltaCrdt for LwwMap<K, V> {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn delta_since(&self, peer: &Self::Digest) -> Self {
-        let my_live = self.live_context();
-        let mut raw_entries = Vec::new();
-        for (key, vals) in &self.entries {
-            #[cfg(target_arch = "wasm32")]
-            let unseen = merge_dots(vals, &self.ctx, &[], &peer.ctx);
-            #[cfg(not(target_arch = "wasm32"))]
-            let unseen: Vec<(Dot, LwwValue<V>)> = vals
-                .iter()
-                .filter(|(d, _)| !peer.ctx.contains(*d))
-                .cloned()
-                .collect();
-            if !unseen.is_empty() {
-                raw_entries.push((key.clone(), unseen));
-            }
-        }
-        let delta_ctx = crate::compute_causal_delta_ctx(&self.ctx, &my_live, peer);
-        Self {
-            entries: OrderedMap::from_sorted_unique(raw_entries),
-            ctx: delta_ctx,
-        }
+        self.delta_since_bounded(peer, usize::MAX).0
     }
 }
 

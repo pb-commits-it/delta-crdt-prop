@@ -386,13 +386,13 @@ fn unpack_handle(handle: u32) -> Result<(u32, usize), i32> {
 /// Returns `true` when the heap can absorb `input_len` bytes of worst-case
 /// decode expansion plus `live_halves / 2` times everything currently live.
 ///
-/// Growing calls use `3x` the live heap (a growing `Vec` briefly holds its
-/// old and doubled buffers, and merges / rebuilds allocate state-sized
-/// scratch). Reads, exports and shrinking edits use `1.5x`, so a document
-/// that reached the growth limit can still be read, exported, edited down
-/// and freed: growth stops at about a third of the heap, and the largest
-/// state a single permitted growing call can leave behind (about 35 MiB)
-/// still passes the `1.5x` check.
+/// Merges and other growing calls use `3x` the live heap (a growing `Vec`
+/// briefly holds its old and doubled buffers, and merges / rebuilds allocate
+/// state-sized scratch); local inserts use `4x`. Reads, exports, bounded
+/// `delta_since` and shrinking edits use `1.5x`, so a document that reached
+/// a growth limit can still be read, exported, synced out in chunks, edited
+/// down and freed: the largest state a single permitted growing call can
+/// leave behind (about 35 MiB) still passes the `1.5x` check.
 fn within_budget(input_len: usize, live_halves: usize) -> bool {
     let in_use = heap_in_use();
     (in_use / 2)
@@ -402,8 +402,11 @@ fn within_budget(input_len: usize, live_halves: usize) -> bool {
 }
 
 /// Live-heap multiplier (in halves) required by `op`; `0` means exempt.
-const fn op_live_halves(op: u32) -> usize {
+/// A bounded `delta_since` (`arg1 > 0`) only copies one chunk, so it is a
+/// read; an unbounded one may copy the whole state.
+const fn op_live_halves(op: u32, arg1: u32) -> usize {
     match op {
+        OP_DELTA_SINCE if arg1 > 0 => 3,
         OP_FREE | OP_LEN | OP_TOMBSTONE_COUNT | OP_FUGUE_NODE_COUNT => 0,
         OP_CREATE
         | OP_ENCODE
@@ -423,6 +426,11 @@ const fn op_live_halves(op: u32) -> usize {
         | OP_STABILITY_OBSERVE => 3,
         // GC needs about half the state as scratch and then shrinks it.
         OP_FUGUE_COMPACT_TOMBSTONES => 4,
+        // Local edits stop one notch earlier than remote merges, so any
+        // document built locally can still be received, chunk by chunk, by
+        // a fresh peer under the merge rule.
+        OP_AWORSET_INSERT | OP_MVREG_WRITE | OP_LWWMAP_PUT | OP_FUGUE_INSERT_CHAR
+        | OP_FUGUE_INSERT_TEXT => 8,
         _ => 6,
     }
 }
@@ -557,6 +565,11 @@ fn encode_dot_map_digest(map: &ByteMap) -> Result<Vec<u8>, WireError> {
     encode_contexts(WireTag::CausalDigest, None, &[map.context(), &live])
 }
 
+/// `delta_since` chunk size from `arg1` (`0` = unlimited).
+fn max_items(arg1: u32) -> usize {
+    if arg1 == 0 { usize::MAX } else { arg1 as usize }
+}
+
 fn to_i32(n: usize) -> i32 {
     i32::try_from(n).unwrap_or(ERR_INVALID_INPUT)
 }
@@ -593,7 +606,9 @@ fn dispatch_dotmap(
             let Ok(peer) = CausalDigest::decode_from_slice(input) else {
                 return ERR_WIRE_DECODE;
             };
-            map.delta_since(&peer)
+            let (delta, complete) = map.delta_since_bounded(&peer, max_items(arg1));
+            let code = store_encoded(result_buf, encode_dot_map(kind, &delta));
+            return if code == OK && !complete { 1 } else { code };
         }
         OP_LEN => {
             let count = if kind == DotMapKind::MvReg {
@@ -756,7 +771,9 @@ fn dispatch_fugue(
             let Ok(peer) = FugueDigest::decode_from_slice(input) else {
                 return ERR_WIRE_DECODE;
             };
-            fugue.delta_since(&peer)
+            let (delta, complete) = fugue.delta_since_bounded(&peer, max_items(arg1));
+            let code = store_encoded(result_buf, delta.encode_to_vec());
+            return if code == OK && !complete { 1 } else { code };
         }
         OP_LEN => return to_i32(fugue.len()),
         OP_TOMBSTONE_COUNT => return to_i32(fugue.tombstone_count()),
@@ -867,7 +884,7 @@ pub extern "C" fn crdt_call(
     val1: u64,
 ) -> i32 {
     state_lock::with_runtime_i32(|rt| {
-        let halves = op_live_halves(op);
+        let halves = op_live_halves(op, arg1);
         let code = if halves == 0 || within_budget(rt.input_buf.len(), halves) {
             dispatch_call(rt, op, handle, arg0, arg1, val0, val1)
         } else {
@@ -986,9 +1003,16 @@ fn dispatch_call(
 mod tests {
     use super::*;
 
+    /// The host runtime is one process-wide instance; tests that drive it
+    /// must not interleave (they read `last_error` across calls).
+    static RUNTIME_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[allow(clippy::cast_sign_loss)]
     fn stale_handles_never_revive_after_generation_exhaustion() {
+        let _serial = RUNTIME_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let first = crdt_call(OP_CREATE, 0, KIND_FUGUE, 0, 0, 0);
         assert!(first > 0);
         let first = first as u32;
@@ -1018,6 +1042,9 @@ mod tests {
 
     #[test]
     fn oversized_input_is_refused_not_trapped() {
+        let _serial = RUNTIME_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(wasm_input_prepare((MAX_WASM_INPUT_BYTES + 1) as u32), 0);
         assert_eq!(wasm_last_error(), ERR_RESOURCE_LIMIT);
     }
