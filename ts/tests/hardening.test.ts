@@ -411,6 +411,50 @@ test("digests above 1 MiB are accepted for (chunked) sync", async () => {
   }
 });
 
+test("chunks with wide dot encodings still fit the input cap", async () => {
+  const rt = await loadRuntime();
+  const peerRt = await loadRuntime();
+  const a = rt.createFugueText();
+  const b = peerRt.createFugueText();
+  try {
+    // 24k nodes, each from its own 52-bit replica with a 52-bit sequence
+    // number, chained: every node and its context interval encode wide.
+    const big = 2 ** 52;
+    const total = 24_000;
+    for (const [lo, hi] of [
+      [0, 12_000],
+      [12_000, total],
+    ] as const) {
+      const nodes: RawNode[] = [];
+      for (let i = lo; i < hi; i++) {
+        nodes.push({
+          dot: [big + i, big + 1],
+          parent: i === 0 ? null : [big + i - 1, big + 1],
+          right: true,
+          ro: null,
+        });
+      }
+      const msg = fugueMessage(nodes);
+      assert.ok(msg.byteLength <= MAX_INPUT_BYTES, `${msg.byteLength}`);
+      a.applyDelta(msg);
+    }
+    assert.equal(a.len(), total);
+    let rounds = 0;
+    for (;;) {
+      const { delta, complete } = a.deltaSinceChunk(b.digest(), 0xffff_ffff);
+      assert.ok(delta.byteLength <= MAX_INPUT_BYTES, `chunk ${delta.byteLength}`);
+      b.applyDelta(delta);
+      rounds++;
+      if (complete) break;
+      assert.ok(rounds < 100);
+    }
+    assert.equal(b.len(), total);
+  } finally {
+    a.free();
+    b.free();
+  }
+});
+
 test("a trapped instance is reported dead instead of failing silently", async () => {
   const bytes = await readFile(WASM_PATH);
   const original = WebAssembly.instantiate;

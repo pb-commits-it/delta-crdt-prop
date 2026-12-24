@@ -108,10 +108,14 @@ const TEXT_INSERT_EXPANSION: usize = 384;
 const MAX_LOCAL_INPUT_BYTES: usize = MAX_WASM_INPUT_BYTES - 64 * 1024;
 /// Largest byte budget of one bounded `delta_since` chunk.
 const MAX_CHUNK_BYTES: usize = MAX_WASM_INPUT_BYTES - 64 * 1024;
-/// Upper bound on one encoded Fugue node (dot, parent, side, origin, char).
-const FUGUE_NODE_WIRE_BYTES: usize = 48;
-/// Upper bound on the per-value wire overhead of a dot-store entry.
-const WIRE_ITEM_OVERHEAD: usize = 48;
+/// Worst-case encoded bytes of one Fugue node: three 20-byte dots, four
+/// flag bytes, a char, plus its dot's interval in the chunk's contexts.
+const FUGUE_NODE_WIRE_BYTES: usize = 136;
+/// Worst-case per-value wire overhead of a dot-store entry (dot, timestamp,
+/// length prefixes, key prefix, and its dot's context interval).
+const WIRE_ITEM_OVERHEAD: usize = 96;
+/// Smallest chunk budget tried before giving up on fitting the input cap.
+const MIN_CHUNK_BYTES: usize = 1024;
 /// Transient heap per chunk byte (selected clones, delta rebuild, encoding).
 const CHUNK_EXPANSION: usize = 8;
 /// Assumed worst-case in-memory bytes per input byte while decoding and
@@ -645,11 +649,24 @@ fn dispatch_dotmap(
             let Ok(peer) = CausalDigest::decode_from_slice(input) else {
                 return ERR_WIRE_DECODE;
             };
-            let (delta, complete) = map.delta_since_bounded(&peer, chunk_bytes(arg1), |k, lv| {
-                k.len() + lv.value.len() + WIRE_ITEM_OVERHEAD
-            });
-            let code = store_encoded(result_buf, encode_dot_map(kind, &delta));
-            return if code == OK && !complete { 1 } else { code };
+            let unbounded = arg1 == 0;
+            let mut budget = chunk_bytes(arg1);
+            // Weights are worst-case estimates; still verify the encoded size
+            // and halve the budget until the chunk fits a peer's input cap.
+            loop {
+                let (delta, complete) = map.delta_since_bounded(&peer, budget, |k, lv| {
+                    k.len() + lv.value.len() + WIRE_ITEM_OVERHEAD
+                });
+                let encoded = encode_dot_map(kind, &delta);
+                let fits = encoded
+                    .as_ref()
+                    .is_ok_and(|b| b.len() <= MAX_WASM_INPUT_BYTES);
+                if unbounded || fits || budget <= MIN_CHUNK_BYTES {
+                    let code = store_encoded(result_buf, encoded);
+                    return if code == OK && !complete { 1 } else { code };
+                }
+                budget /= 2;
+            }
         }
         OP_LEN => {
             let count = if kind == DotMapKind::MvReg {
@@ -812,10 +829,21 @@ fn dispatch_fugue(
             let Ok(peer) = FugueDigest::decode_from_slice(input) else {
                 return ERR_WIRE_DECODE;
             };
-            let (delta, complete) =
-                fugue.delta_since_bounded(&peer, chunk_bytes(arg1), |_| FUGUE_NODE_WIRE_BYTES);
-            let code = store_encoded(result_buf, delta.encode_to_vec());
-            return if code == OK && !complete { 1 } else { code };
+            let unbounded = arg1 == 0;
+            let mut budget = chunk_bytes(arg1);
+            loop {
+                let (delta, complete) =
+                    fugue.delta_since_bounded(&peer, budget, |_| FUGUE_NODE_WIRE_BYTES);
+                let encoded = delta.encode_to_vec();
+                let fits = encoded
+                    .as_ref()
+                    .is_ok_and(|b| b.len() <= MAX_WASM_INPUT_BYTES);
+                if unbounded || fits || budget <= MIN_CHUNK_BYTES {
+                    let code = store_encoded(result_buf, encoded);
+                    return if code == OK && !complete { 1 } else { code };
+                }
+                budget /= 2;
+            }
         }
         OP_LEN => return to_i32(fugue.len()),
         OP_TOMBSTONE_COUNT => return to_i32(fugue.tombstone_count()),
