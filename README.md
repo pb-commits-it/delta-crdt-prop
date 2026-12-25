@@ -126,7 +126,7 @@ try {
 
 ## Measured Verification & Benchmarks
 
-All measurements below were recorded at commit `8f64a2fe1890e40b408354ed8b9127491e109d22` (**CPU-only** on one Linux `x86_64` host: AMD Ryzen 7 9700X, Rust `1.100.1` `--release` and MSRV `1.85.0`, Node.js `v24.8.0`; **GPU: not measured**). The 8-peer chaos proof (§2) and CPU microbenchmarks (§5) were re-measured on that exact commit under quiet host load (1-min load average `1.93`, vs. `19.8` on the earlier busy shared host — lower wall times reflect reduced host contention, not an algorithm change); the property fuzzer (§3) and single-message adversarial suite (§4) retain timings from the earlier busy-host run (1-min load `19.6`–`19.8`, noted per block). Convergence digests, packet counts, and wire sizes are deterministic.
+Measurements below are **CPU-only** on one Linux `x86_64` host (AMD Ryzen 7 9700X, Rust `1.100.1` `--release` and MSRV `1.85.0`, Node.js `v24.8.0`; **GPU: not measured**). The 8-peer chaos proof (§2) and CPU microbenchmarks (§5) were recorded under quiet host load (1-min load average `1.93`) at commit `8f64a2fe1890e40b408354ed8b9127491e109d22`; the property fuzzer (§3) and single-message adversarial suite (§4), along with the `< 60 KiB` WebAssembly size table (§1), retain figures from the earlier busy-host run (1-min load `19.6`–`19.8`, noted per block) at commit `b23b4e20686af9783750dd42536402694c7eeee3` (`b23b4e20686a..8f64a2fe1890` modifies `README.md` only, so product source is identical; lower wall times in §§2 and 5 reflect reduced host contention, not an algorithm change). Convergence digests, packet counts, and wire sizes are deterministic.
 
 ### 1. WebAssembly Binary Size (`< 60 KiB` Raw Gate)
 
