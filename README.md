@@ -126,7 +126,7 @@ try {
 
 ## Measured Verification & Benchmarks
 
-All measurements below are **CPU-only** on one Linux `x86_64` host (Rust `1.100.1` `--release` and MSRV `1.85.0`, Node.js `v24.8.0`). **GPU: not measured.** The host was shared and loaded throughout (1-min load average `19.6`–`19.8` during this run, recorded per block; it never fell below 8 during the work), so absolute latencies are pessimistic and noisy; the convergence digests, counts and sizes are deterministic.
+All measurements below were recorded at commit `8f64a2fe1890e40b408354ed8b9127491e109d22` (**CPU-only** on one Linux `x86_64` host: AMD Ryzen 7 9700X, Rust `1.100.1` `--release` and MSRV `1.85.0`, Node.js `v24.8.0`; **GPU: not measured**). The 8-peer chaos proof (§2) and CPU microbenchmarks (§5) were re-measured on that exact commit under quiet host load (1-min load average `1.93`, vs. `19.8` on the earlier busy shared host — lower wall times reflect reduced host contention, not an algorithm change); the property fuzzer (§3) and single-message adversarial suite (§4) retain timings from the earlier busy-host run (1-min load `19.6`–`19.8`, noted per block). Convergence digests, packet counts, and wire sizes are deterministic.
 
 ### 1. WebAssembly Binary Size (`< 60 KiB` Raw Gate)
 
@@ -139,10 +139,10 @@ The worst-case-bounded algorithms (order-maintenance rebuild, worklist GC, memoi
 
 ### 2. Deterministic 8-Peer 500,000-Op Network-Chaos Proof
 
-Command: `./target/release/delta-crdt-sim chaos-proof --peers 8 --ops 500000 --seed 202612230030` (1-min load `19.8`, elapsed `2.845 s`, `175,718 ops/s`):
+Command: `./target/release/delta-crdt-sim chaos-proof --peers 8 --ops 500000 --seed 202612230030` (seed `0x2f2ca1478e`, 1-min load `1.93`, elapsed `1.624 s`, `307,926 ops/s`, `all_converged: true`):
 
-- **Chaos injected:** `567,662` canonical wire packets sent (`39.3 MB` total), `268,051` delivered, `334,696` dropped (rotating 2-way, 3-way, and asymmetric-ring partitions across `200` epochs + `20%` probabilistic loss), `35,085` duplicated (`15%`), `223,571` out-of-order delayed (`0..=24` ticks), `335` decentralized `delta_since` rounds, `2,696` `compact_tombstones` GC runs. Stability reports are accepted only from their own sender (`observe_from`).
-- **Post-heal convergence:** `100%` bit-identical across all 8 peers (`PartialEq`, canonical wire bytes, and FIPS 180-4 SHA-256 digest); the digests are identical to the pre-hardening build:
+- **Chaos injected:** `567,662` canonical wire packets sent (`39,287,468 B` / `39.3 MB` decimal total), `268,051` delivered, `334,696` dropped (rotating 2-way, 3-way, and asymmetric-ring partitions across `200` epochs + `20%` probabilistic loss), `35,085` duplicated (`15%`), `223,571` out-of-order delayed (`0..=24` ticks), `335` decentralized `delta_since` rounds, `2,696` `compact_tombstones` GC runs. Stability reports are accepted only from their own sender (`observe_from`).
+- **Post-heal convergence:** `100%` bit-identical across all 8 peers and all 4 CRDTs (`converged=true` each, `all_converged: true`; `PartialEq`, canonical wire bytes, and FIPS 180-4 SHA-256 digest); the digests are identical to the pre-hardening build:
 
 | CRDT | Ops | Final Live | Peak Tombstones | Final Tombstones | Max Context Intervals | Converged Wire Size | Converged SHA-256 (prefix) |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -181,18 +181,18 @@ WASM: a 9.97 MB message is refused with `ResourceLimit` instead of trapping, and
 
 ### 5. CPU Microbenchmarks & Delta Wire Compression
 
-Command: `./target/release/delta-crdt-sim bench-report --samples 1000` (CPU-only; GPU: not measured; 1-min load `19.8`; tails are dominated by host contention):
+Command: `./target/release/delta-crdt-sim bench-report --samples 1000` (CPU-only; GPU: not measured; 1-min load `1.93`; $n = 1{,}000$ timed samples per operation in `ns/op` — batch size $B = 32$ ops/sample for `AW-ORSet`/`LWW-Map` seeded at $N = 1{,}000$, $B = 64$ for `MV-Register`, $B = 4$ for `Fugue` insert seeded at $N = 500$, $B = 1$ for `Fugue` delta join seeded at $N = 500$):
 
-| Operation | p50 (ns) | p95 (ns) | p99 (ns) | mean (ns) |
+| Operation (seeded state $N$) | p50 (ns/op) | p95 (ns/op) | p99 (ns/op) | mean (ns/op) |
 |---|---:|---:|---:|---:|
-| `AW-ORSet` insert ($N = 1{,}000$) | 309.0 | 392.3 | 424.2 | 341.7 |
-| `AW-ORSet` delta join ($N = 1{,}000$) | 11,238.8 | 12,129.3 | 83,684.1 | 12,233.9 |
-| `MV-Register` write | 147.1 | 252.2 | 284.0 | 156.1 |
-| `MV-Register` delta join | 40.1 | 47.6 | 56.8 | 41.1 |
-| `LWW-Map` put ($N = 1{,}000$) | 263.0 | 335.7 | 394.5 | 271.9 |
-| `LWW-Map` delta join ($N = 1{,}000$) | 7,112.8 | 7,381.2 | 7,554.7 | 7,216.4 |
-| `Fugue` insert ($N = 500$) | 328.2 | 661.2 | 1,044.5 | 369.6 |
-| `Fugue` delta join ($N = 500$) | 300.0 | 581.0 | 1,303.0 | 355.7 |
+| `AW-ORSet` insert ($N = 1{,}000$) | 144.3 | 184.7 | 306.2 | 161.2 |
+| `AW-ORSet` delta join ($N = 1{,}000$) | 5,642.0 | 5,724.6 | 5,972.9 | 5,569.7 |
+| `MV-Register` write | 70.4 | 138.1 | 152.2 | 75.2 |
+| `MV-Register` delta join | 18.8 | 30.2 | 35.2 | 20.3 |
+| `LWW-Map` put ($N = 1{,}000$) | 148.1 | 216.3 | 273.6 | 166.0 |
+| `LWW-Map` delta join ($N = 1{,}000$) | 3,455.6 | 3,561.8 | 3,933.7 | 3,477.9 |
+| `Fugue` insert ($N = 500$) | 200.5 | 405.8 | 563.5 | 262.5 |
+| `Fugue` delta join ($N = 500$) | 151.0 | 211.0 | 762.0 | 176.7 |
 
 `Fugue` delta join no longer rebuilds the document (previously ~24 µs p50 at `N = 500`).
 
