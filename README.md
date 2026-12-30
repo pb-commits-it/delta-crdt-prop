@@ -1,6 +1,6 @@
 # `delta-crdt-prop`
 
-Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, and `Fugue` maximal-non-interleaving sequence/text) in `#![no_std]` + `alloc` safe Rust (`#![forbid(unsafe_code)]`, MSRV `1.85.0`), compiled to both native Rust and a `< 60 KiB` raw WebAssembly module (`53,544` B ≈ `52.3 KiB` raw / `24.2 KiB` gzipped on stable; `56,312` B ≈ `55.0 KiB` on MSRV) with a zero-runtime-dependency TypeScript SDK, a deterministic 8-peer 500,000-operation network-chaos proof suite, and an adversarial CPU-cost suite: every merge, decode, rebuild and GC path is `O(n log n)` worst case.
+Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, and `Fugue` maximal-non-interleaving sequence/text) with a `#![no_std]` + `alloc` safe Rust core (`crates/delta-crdt` and `crates/delta-crdt-sim` enforce `#![forbid(unsafe_code)]`, MSRV `1.85.0`), compiled to both native Rust and a `< 60 KiB` raw WebAssembly module (`53,544` B ≈ `52.3 KiB` raw / `24.2 KiB` gzipped on stable; `56,312` B ≈ `55.0 KiB` on MSRV; `unsafe` is confined to `crates/delta-crdt-wasm`'s `wasm32` allocator and C-ABI boundary) with a zero-runtime-dependency TypeScript SDK, a deterministic 8-peer 500,000-operation network-chaos proof suite, and an adversarial CPU-cost suite (`O(n log n)` core merge, decode, rebuild, and GC algorithms — with amortized `O(log n)` order-maintenance list insertion and a heap-capped linear-scan WASM freelist; see [Security model](#security-model--resource-limits)).
 
 ## Why Delta-State Causal CRDTs
 

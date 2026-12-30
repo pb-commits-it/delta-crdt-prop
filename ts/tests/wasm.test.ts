@@ -12,10 +12,12 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH =
-  process.env["DELTA_CRDT_WASM_PATH"] ??
+  process.env["DELTA_CRDT_WASM_PATH"] ||
   resolve(
     __dirname,
-    "../../../target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm",
+    "../../..",
+    process.env["CARGO_TARGET_DIR"] || "target",
+    "wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm",
   );
 const MAX_RAW_WASM_BYTES = 60 * 1024; // 61,440 bytes (< 60 KiB raw uncompressed)
 

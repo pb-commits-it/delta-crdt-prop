@@ -11,6 +11,12 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
+case "${TARGET_DIR}" in
+  /*) ;;
+  *) TARGET_DIR="${ROOT}/${TARGET_DIR}" ;;
+esac
+
 if [ -d "${ROOT}/.github/workflows" ]; then
   echo "FAIL: .github/workflows must not exist" >&2
   exit 1
@@ -45,7 +51,7 @@ build_and_check_wasm() {
   local out_file="$2"
   cargo "+${tc}" clippy --locked -p delta-crdt-wasm --target wasm32-unknown-unknown -- -D warnings
   cargo "+${tc}" build --locked --profile wasm-release --target wasm32-unknown-unknown -p delta-crdt-wasm
-  local raw_in="${ROOT}/target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.wasm"
+  local raw_in="${TARGET_DIR}/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.wasm"
   "${CACHE_ROOT}/bin/wasm-opt" "${WASM_OPT_FLAGS[@]}" "${raw_in}" -o "${out_file}"
   local raw_sz gzip_sz
   raw_sz="$(wc -c < "${out_file}")"
@@ -76,8 +82,8 @@ cargo "+${STABLE_TOOLCHAIN}" build --locked --workspace --release
 if [ -d "${ROOT}/crates/delta-crdt-wasm" ]; then
   "${ROOT}/scripts/install_toolchain.sh" wasm
   echo "==> [verify] WASM < 60 KiB build & optimization gate (${MSRV_TOOLCHAIN} + ${STABLE_TOOLCHAIN})"
-  MSRV_WASM="${ROOT}/target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.msrv.opt.wasm"
-  STABLE_WASM="${ROOT}/target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm"
+  MSRV_WASM="${TARGET_DIR}/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.msrv.opt.wasm"
+  STABLE_WASM="${TARGET_DIR}/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm"
   build_and_check_wasm "${MSRV_TOOLCHAIN}" "${MSRV_WASM}"
   build_and_check_wasm "${STABLE_TOOLCHAIN}" "${STABLE_WASM}"
 

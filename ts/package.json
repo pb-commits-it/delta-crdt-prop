@@ -4,18 +4,22 @@
   "description": "Zero-runtime-dependency TypeScript SDK for delta-crdt WebAssembly causal CRDTs",
   "license": "MIT",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
     }
   },
+  "files": [
+    "dist/src"
+  ],
   "scripts": {
     "build": "tsc",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
-    "test": "tsc && node --test dist/tests/wasm.test.js dist/tests/hardening.test.js"
+    "test": "tsc && node --test dist/tests/wasm.test.js dist/tests/hardening.test.js dist/tests/package-exports.test.js"
   },
   "dependencies": {},
   "devDependencies": {

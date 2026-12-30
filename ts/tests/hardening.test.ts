@@ -14,10 +14,12 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH =
-  process.env["DELTA_CRDT_WASM_PATH"] ??
+  process.env["DELTA_CRDT_WASM_PATH"] ||
   resolve(
     __dirname,
-    "../../../target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm",
+    "../../..",
+    process.env["CARGO_TARGET_DIR"] || "target",
+    "wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm",
   );
 
 /** Generous per-payload budget; the pre-fix module took 3.5 s to 348 s. */
