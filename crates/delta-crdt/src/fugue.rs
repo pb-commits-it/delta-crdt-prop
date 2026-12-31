@@ -180,6 +180,7 @@ pub struct Fugue<T> {
     cleared_ro: CausalContext,
     visible: Vec<Dot>,
     cache: OrderCache,
+    state_version: u64,
 }
 
 impl<T: PartialEq> PartialEq for Fugue<T> {
@@ -406,7 +407,18 @@ impl<T> Fugue<T> {
             cleared_ro: CausalContext::new(),
             visible: Vec::new(),
             cache: OrderCache::empty(),
+            state_version: 0,
         }
+    }
+
+    /// Returns the monotonic state version counter, bumped on every mutation,
+    /// tombstone compaction, or join.
+    pub const fn state_version(&self) -> u64 {
+        self.state_version
+    }
+
+    pub(crate) fn iter_nodes(&self) -> impl ExactSizeIterator<Item = (&Dot, &FugueNode<T>)> {
+        self.nodes.iter()
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -425,6 +437,7 @@ impl<T> Fugue<T> {
             cleared_ro,
             visible: Vec::new(),
             cache: OrderCache::empty(),
+            state_version: 0,
         };
         if !fugue.nodes.is_empty() {
             fugue.rebuild_visible();
@@ -852,6 +865,7 @@ impl<T: Ord + Clone> Fugue<T> {
         self.visible.insert(index, dot);
         self.cache.occupy(parent, side);
         self.cache.hint = index;
+        self.state_version = self.state_version.wrapping_add(1);
 
         let delta_visible = if parent.is_none() && right_origin.is_none() {
             vec![dot]
@@ -870,6 +884,7 @@ impl<T: Ord + Clone> Fugue<T> {
             // The lone node may be an orphan inside the delta, so the delta's
             // caches are not exact: any join into it rebuilds.
             cache: OrderCache::default(),
+            state_version: 0,
         })
     }
 
@@ -1040,6 +1055,7 @@ impl<T: Ord + Clone> Fugue<T> {
         self.visible.extend(run);
         self.visible[index + 1..].rotate_right(len);
         self.cache.hint = index + values.len() - 1;
+        self.state_version = self.state_version.wrapping_add(1);
         let dots: Vec<Dot> = raw_nodes.iter().map(|(d, _)| *d).collect();
         let ctx = CausalContext::from_sorted_dots(&dots).unwrap_or_default();
         // The delta is a chain hanging off the first node. Inside the delta
@@ -1060,6 +1076,7 @@ impl<T: Ord + Clone> Fugue<T> {
             cleared_ro: CausalContext::new(),
             visible,
             cache: OrderCache::default(),
+            state_version: 0,
         })
     }
 
@@ -1075,6 +1092,7 @@ impl<T: Ord + Clone> Fugue<T> {
             node.value = None;
         }
         self.deleted.insert_dot(dot);
+        self.state_version = self.state_version.wrapping_add(1);
 
         Ok(Self {
             nodes: OrderedMap::new(),
@@ -1084,6 +1102,7 @@ impl<T: Ord + Clone> Fugue<T> {
             cleared_ro: CausalContext::new(),
             visible: Vec::new(),
             cache: OrderCache::empty(),
+            state_version: 0,
         })
     }
 
@@ -1245,6 +1264,7 @@ impl<T: Ord + Clone> Fugue<T> {
             .union(&gc_cleared_ro)
             .difference(&self.pruned);
         let reparented = CausalContext::from_dot_set(reparented);
+        self.state_version = self.state_version.wrapping_add(1);
         self.build_gc_delta(gc_pruned, gc_cleared_ro, &reparented)
     }
 
@@ -1327,6 +1347,7 @@ impl<T: Ord + Clone> Fugue<T> {
         if struct_changed || (!new_dots.is_empty() && !self.try_place_new(&new_dots)) {
             self.rebuild_visible();
         }
+        self.state_version = self.state_version.wrapping_add(1);
     }
 
     /// Places freshly joined nodes (`new_dots`, ascending) into `visible`
@@ -1560,6 +1581,7 @@ impl<T: Ord + Clone> Fugue<T> {
         if changed {
             self.rebuild_visible();
         }
+        self.state_version = self.state_version.wrapping_add(1);
     }
 }
 
@@ -1600,6 +1622,7 @@ impl<T: Ord + Clone> JoinSemilattice for Fugue<T> {
                 if stripped_any {
                     self.visible.retain(|dot| !other.deleted.contains(*dot));
                 }
+                self.state_version = self.state_version.wrapping_add(1);
                 return;
             }
 

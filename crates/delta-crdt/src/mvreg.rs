@@ -12,11 +12,20 @@ use crate::wire::{WireAtom, WireDecode, WireEncode, WireError, WireReader, WireT
 use crate::{CausalDigest, DeltaCrdt, JoinSemilattice};
 
 /// Multi-Value Register (`MV-Register`) preserving all causally concurrent values.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct MvRegister<T> {
     entries: Vec<(Dot, T)>,
     ctx: CausalContext,
+    state_version: u64,
 }
+
+impl<T: PartialEq> PartialEq for MvRegister<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.ctx == other.ctx
+    }
+}
+
+impl<T: Eq> Eq for MvRegister<T> {}
 
 impl<T> Default for MvRegister<T> {
     fn default() -> Self {
@@ -30,7 +39,13 @@ impl<T> MvRegister<T> {
         Self {
             entries: Vec::new(),
             ctx: CausalContext::new(),
+            state_version: 0,
         }
+    }
+
+    /// Returns the monotonic state version counter, bumped on every mutation or join.
+    pub const fn state_version(&self) -> u64 {
+        self.state_version
     }
 
     /// Returns the number of currently live concurrent values.
@@ -63,7 +78,7 @@ impl<T> MvRegister<T> {
         0
     }
 
-    fn live_context(&self) -> CausalContext {
+    pub(crate) fn live_context(&self) -> CausalContext {
         let dots: Vec<Dot> = self.entries.iter().map(|(d, _)| *d).collect();
         CausalContext::from_sorted_dots(&dots).unwrap_or_default()
     }
@@ -78,9 +93,11 @@ impl<T: Ord + Clone> MvRegister<T> {
         retired.push(dot);
         let delta_ctx = CausalContext::from_dot_set(retired);
         self.entries.push((dot, value.clone()));
+        self.state_version = self.state_version.wrapping_add(1);
         Ok(Self {
             entries: vec![(dot, value)],
             ctx: delta_ctx,
+            state_version: 0,
         })
     }
 
@@ -92,10 +109,61 @@ impl<T: Ord + Clone> MvRegister<T> {
         }
         let delta_ctx = self.live_context();
         self.entries.clear();
+        self.state_version = self.state_version.wrapping_add(1);
         Self {
             entries: Vec::new(),
             ctx: delta_ctx,
+            state_version: 0,
         }
+    }
+
+    /// Like [`DeltaCrdt::delta_since`], but carries live `(dot, value)` entries
+    /// only up to a total `weight` of `budget` (at least one entry when any
+    /// unseen entries exist), returning `(delta, complete)`.
+    ///
+    /// Live dots omitted from a chunk are excluded from `delta.ctx` so the peer
+    /// never mistakes them for removals; remaining budget pays for removal
+    /// intervals in canonical order.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn delta_since_bounded(
+        &self,
+        peer: &CausalDigest,
+        budget: usize,
+        weight: impl Fn(&T) -> usize,
+    ) -> (Self, bool) {
+        let my_live = self.live_context();
+        let mut raw_entries: Vec<(Dot, T)> = Vec::new();
+        let mut included: Vec<Dot> = Vec::new();
+        let mut complete = true;
+        let mut used = 0usize;
+        for (dot, val) in &self.entries {
+            if peer.ctx.contains(*dot) {
+                continue;
+            }
+            let w = weight(val);
+            if used > 0 && used.saturating_add(w) > budget {
+                complete = false;
+                break;
+            }
+            used = used.saturating_add(w);
+            raw_entries.push((*dot, val.clone()));
+            included.push(*dot);
+        }
+        let full_ctx = crate::compute_causal_delta_ctx(&self.ctx, &my_live, peer);
+        let removals = full_ctx.difference(&my_live);
+        let allowance = budget.saturating_sub(used) / CausalContext::MAX_INTERVAL_WIRE_BYTES;
+        let floor = usize::from(included.is_empty());
+        let (removals, all_removals) = removals.take_intervals(allowance.max(floor));
+        complete &= all_removals;
+        let delta_ctx = CausalContext::from_sorted_dots(&included)
+            .unwrap_or_default()
+            .union(&removals);
+        let delta = Self {
+            entries: raw_entries,
+            ctx: delta_ctx,
+            state_version: 0,
+        };
+        (delta, complete)
     }
 
     /// Computes a sound delta given only a peer's observed [`CausalContext`].
@@ -112,6 +180,7 @@ impl<T: Ord + Clone> MvRegister<T> {
         Self {
             entries: unseen,
             ctx: self.ctx.difference(&shared_live),
+            state_version: 0,
         }
     }
 }
@@ -172,6 +241,7 @@ impl<T: Ord + Clone> JoinSemilattice for MvRegister<T> {
         }
         self.entries = merged;
         self.ctx.join(&other.ctx);
+        self.state_version = self.state_version.wrapping_add(1);
     }
 }
 
@@ -198,6 +268,7 @@ impl<T: Ord + Clone> DeltaCrdt for MvRegister<T> {
         Self {
             entries: unseen,
             ctx: delta_ctx,
+            state_version: 0,
         }
     }
 }
@@ -240,6 +311,10 @@ impl<T: WireAtom> WireDecode for MvRegister<T> {
             entries.push((dot, value));
         }
 
-        Ok(Self { entries, ctx })
+        Ok(Self {
+            entries,
+            ctx,
+            state_version: 0,
+        })
     }
 }

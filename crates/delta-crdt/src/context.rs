@@ -490,6 +490,120 @@ impl CausalContext {
         let second = Self::decode_body(r)?;
         Ok((first, second))
     }
+
+    /// Returns a new context containing only intervals whose replica routes into
+    /// `buckets` at Merkle `depth` (`1..=8`).
+    ///
+    /// Runs in a single `O(intervals)` pass. Returns an empty context if `depth`
+    /// is out of range or `buckets` is not strictly ascending and `< 2^depth`.
+    #[must_use]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn filter_buckets(&self, depth: u8, buckets: &[u16]) -> Self {
+        let Some(mask) = bucket_bitset(depth, buckets) else {
+            return Self::new();
+        };
+        let mut out = Vec::new();
+        let mut last: Option<(ReplicaId, bool)> = None;
+        for &(r, lo, hi) in &self.ranges {
+            let keep = match last {
+                Some((lr, lk)) if lr == r => lk,
+                _ => {
+                    let b = crate::sync::bucket_of(r, depth);
+                    let k = bucket_in_bitset(&mask, b);
+                    last = Some((r, k));
+                    k
+                }
+            };
+            if keep {
+                out.push((r, lo, hi));
+            }
+        }
+        Self { ranges: out }
+    }
+
+    /// Returns a new context containing only intervals whose replica does NOT
+    /// route into `buckets` at Merkle `depth` (`1..=8`).
+    ///
+    /// Runs in a single `O(intervals)` pass. Returns a clone of `self` if `depth`
+    /// is out of range or `buckets` is not strictly ascending and `< 2^depth`.
+    #[must_use]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn exclude_buckets(&self, depth: u8, buckets: &[u16]) -> Self {
+        let Some(mask) = bucket_bitset(depth, buckets) else {
+            return self.clone();
+        };
+        let mut out = Vec::new();
+        let mut last: Option<(ReplicaId, bool)> = None;
+        for &(r, lo, hi) in &self.ranges {
+            let exclude = match last {
+                Some((lr, le)) if lr == r => le,
+                _ => {
+                    let b = crate::sync::bucket_of(r, depth);
+                    let e = bucket_in_bitset(&mask, b);
+                    last = Some((r, e));
+                    e
+                }
+            };
+            if !exclude {
+                out.push((r, lo, hi));
+            }
+        }
+        Self { ranges: out }
+    }
+
+    /// Returns `true` iff `depth` and `buckets` are valid (strictly ascending
+    /// `< 2^depth`) and every replica present in `self` routes into `buckets`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn all_replicas_in_buckets(&self, depth: u8, buckets: &[u16]) -> bool {
+        let Some(mask) = bucket_bitset(depth, buckets) else {
+            return false;
+        };
+        let mut last_replica: Option<ReplicaId> = None;
+        for &(r, _, _) in &self.ranges {
+            if last_replica == Some(r) {
+                continue;
+            }
+            last_replica = Some(r);
+            let b = crate::sync::bucket_of(r, depth);
+            if !bucket_in_bitset(&mask, b) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Validates `depth` (`1..=8`) and strictly ascending `buckets` (`< 2^depth`),
+/// returning a 256-bit membership mask.
+pub(crate) fn bucket_bitset(depth: u8, buckets: &[u16]) -> Option<[u64; 4]> {
+    if depth == 0 || depth > crate::sync::MAX_MERKLE_DEPTH {
+        return None;
+    }
+    let limit = 1u16 << depth;
+    let mut mask = [0u64; 4];
+    let mut prev: Option<u16> = None;
+    for &b in buckets {
+        if b >= limit {
+            return None;
+        }
+        if let Some(p) = prev {
+            if b <= p {
+                return None;
+            }
+        }
+        prev = Some(b);
+        mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+    }
+    Some(mask)
+}
+
+#[inline]
+pub(crate) const fn bucket_in_bitset(mask: &[u64; 4], bucket: u16) -> bool {
+    let idx = (bucket >> 6) as usize;
+    if idx >= 4 {
+        return false;
+    }
+    ((mask[idx] >> (bucket & 63)) & 1) != 0
 }
 
 impl JoinSemilattice for CausalContext {

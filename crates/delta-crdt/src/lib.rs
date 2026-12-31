@@ -41,11 +41,13 @@ pub mod buffer;
 pub mod context;
 pub mod dot;
 pub mod fugue;
+pub mod hash;
 pub mod lwwmap;
 pub mod map;
 pub mod mvreg;
 mod order;
 pub mod stability;
+pub mod sync;
 pub mod wire;
 
 pub use aworset::AwOrSet;
@@ -53,10 +55,18 @@ pub use buffer::{DEFAULT_MAX_BUFFER_ENTRIES, DeltaBuffer};
 pub use context::{CausalContext, ContextError};
 pub use dot::{Dot, ReplicaId};
 pub use fugue::{Fugue, FugueDigest, FugueError, FugueNode, Side};
+pub use hash::{Sha256, sha256, sha256_hex};
 pub use lwwmap::{LwwMap, LwwValue};
 pub use map::OrderedMap;
 pub use mvreg::MvRegister;
 pub use stability::{StabilityReport, StabilityTracker};
+pub use sync::{
+    AckSlice, ContextMerkle, DEFAULT_MAX_HELLOS_PER_SESSION, DEFAULT_MERKLE_DEPTH,
+    MAX_MERKLE_DEPTH, MAX_NEGOTIATION_ROUNDS, MAX_SLICE_FRAME_OVERHEAD, MAX_SYNC_CHUNK_BYTES,
+    MIN_SYNC_CHUNK_BYTES, MerkleCache, PROBE_STRIDE, SYNC_DOT_ITEM_OVERHEAD,
+    SYNC_FUGUE_NODE_WEIGHT, SyncConfig, SyncError, SyncFrame, SyncSession, SyncStats, SyncWeight,
+    SyncableCrdt, bucket_of, route_key, sync_bidirectional, sync_unidirectional,
+};
 pub use wire::{
     MAX_COLLECTION_LEN, MAX_STRING_BYTES, MAX_WIRE_BYTES, WIRE_MAGIC, WIRE_VERSION, WireAtom,
     WireDecode, WireEncode, WireError, WireReader, WireTag, WireWriter,

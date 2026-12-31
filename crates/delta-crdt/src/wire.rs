@@ -19,6 +19,7 @@ pub const MAX_STRING_BYTES: usize = 1_048_576;
 
 /// Type tag identifying the payload encoded after the 5-byte `DCRD`+version header.
 #[repr(u8)]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireTag {
     /// Interval-set [`crate::CausalContext`].
@@ -37,6 +38,35 @@ pub enum WireTag {
     FugueDigest = 0x07,
     /// Peer causal-stability gossip report.
     StabilityReport = 0x08,
+    /// Anti-entropy Merkle/digest negotiation and chunked delta transfer frame.
+    SyncFrame = 0x09,
+}
+
+impl WireTag {
+    /// Decodes a raw tag byte, failing closed with [`WireError::InvalidData`] on
+    /// unknown values.
+    pub const fn from_u8(raw: u8) -> Result<Self, WireError> {
+        match raw {
+            0x01 => Ok(Self::CausalContext),
+            0x02 => Ok(Self::AwOrSet),
+            0x03 => Ok(Self::MvRegister),
+            0x04 => Ok(Self::LwwMap),
+            0x05 => Ok(Self::Fugue),
+            0x06 => Ok(Self::CausalDigest),
+            0x07 => Ok(Self::FugueDigest),
+            0x08 => Ok(Self::StabilityReport),
+            0x09 => Ok(Self::SyncFrame),
+            _ => Err(WireError::InvalidData),
+        }
+    }
+
+    /// Returns `true` iff this tag identifies a top-level CRDT state/delta payload.
+    pub const fn is_crdt_state(self) -> bool {
+        matches!(
+            self,
+            Self::AwOrSet | Self::MvRegister | Self::LwwMap | Self::Fugue
+        )
+    }
 }
 
 /// Fail-closed errors returned when encoding or decoding wire messages.
@@ -144,6 +174,26 @@ impl WireWriter {
         Ok(())
     }
 
+    /// Writes raw bytes without a length prefix, enforcing [`MAX_WIRE_BYTES`].
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn write_raw_bytes(&mut self, bytes: &[u8]) -> Result<(), WireError> {
+        self.ensure_capacity(bytes.len())?;
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Writes a fixed-width little-endian `u32`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn write_u32_le(&mut self, v: u32) -> Result<(), WireError> {
+        self.write_raw_bytes(&v.to_le_bytes())
+    }
+
+    /// Writes a fixed-width little-endian `u64`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn write_u64_le(&mut self, v: u64) -> Result<(), WireError> {
+        self.write_raw_bytes(&v.to_le_bytes())
+    }
+
     /// Writes a single byte.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn write_u8(&mut self, v: u8) -> Result<(), WireError> {
@@ -231,6 +281,11 @@ impl<'a> WireReader<'a> {
         self.buf.len().saturating_sub(self.pos)
     }
 
+    /// Returns the current byte offset within the input slice.
+    pub const fn position(&self) -> usize {
+        self.pos
+    }
+
     /// Asserts that all bytes in the input slice were consumed.
     pub fn finish(&self) -> Result<(), WireError> {
         if self.pos == self.buf.len() {
@@ -276,6 +331,46 @@ impl<'a> WireReader<'a> {
         let slice = &self.buf[self.pos..end];
         self.pos = end;
         Ok(slice)
+    }
+
+    /// Reads `len` raw bytes without a length prefix.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn read_raw_bytes(&mut self, len: usize) -> Result<&'a [u8], WireError> {
+        self.take_slice(len)
+    }
+
+    /// Reads a fixed-width little-endian `u32`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn read_u32_le(&mut self) -> Result<u32, WireError> {
+        let s = self.take_slice(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    /// Reads a fixed-width little-endian `u64`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn read_u64_le(&mut self) -> Result<u64, WireError> {
+        let s = self.take_slice(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    /// Reads a fixed 8-byte array.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn read_fixed_8(&mut self) -> Result<[u8; 8], WireError> {
+        let s = self.take_slice(8)?;
+        let mut out = [0u8; 8];
+        out.copy_from_slice(s);
+        Ok(out)
+    }
+
+    /// Reads a fixed 32-byte array.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn read_fixed_32(&mut self) -> Result<[u8; 32], WireError> {
+        let s = self.take_slice(32)?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(s);
+        Ok(out)
     }
 
     /// Reads a single byte.

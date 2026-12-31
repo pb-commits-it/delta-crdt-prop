@@ -32,11 +32,20 @@ pub struct LwwValue<V> {
 type DotValues<V> = Vec<(Dot, LwwValue<V>)>;
 
 /// Causal Last-Writer-Wins Map with Observed-Remove semantics and zero tombstones.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LwwMap<K: Ord, V> {
     entries: OrderedMap<K, DotValues<V>>,
     ctx: CausalContext,
+    state_version: u64,
 }
+
+impl<K: Ord + PartialEq, V: PartialEq> PartialEq for LwwMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.ctx == other.ctx
+    }
+}
+
+impl<K: Ord + Eq, V: Eq> Eq for LwwMap<K, V> {}
 
 impl<K: Ord, V> Default for LwwMap<K, V> {
     fn default() -> Self {
@@ -50,7 +59,13 @@ impl<K: Ord, V> LwwMap<K, V> {
         Self {
             entries: OrderedMap::new(),
             ctx: CausalContext::new(),
+            state_version: 0,
         }
+    }
+
+    /// Returns the monotonic state version counter, bumped on every mutation or join.
+    pub const fn state_version(&self) -> u64 {
+        self.state_version
     }
 
     /// Returns the number of live keys in the map.
@@ -134,6 +149,7 @@ impl<K: Ord, V> LwwMap<K, V> {
         Ok(Self {
             entries: OrderedMap::from_sorted_unique(entries),
             ctx,
+            state_version: 0,
         })
     }
 
@@ -210,9 +226,11 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         retired.push(dot);
         let delta_ctx = CausalContext::from_dot_set(retired);
         let delta_entries = OrderedMap::from_sorted_unique(vec![(key, vec![(dot, lv)])]);
+        self.state_version = self.state_version.wrapping_add(1);
         Ok(Self {
             entries: delta_entries,
             ctx: delta_ctx,
+            state_version: 0,
         })
     }
 
@@ -229,9 +247,11 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         };
         let retired: Vec<Dot> = old_entries.into_iter().map(|(d, _)| d).collect();
         let delta_ctx = CausalContext::from_sorted_dots(&retired).unwrap_or_default();
+        self.state_version = self.state_version.wrapping_add(1);
         Self {
             entries: OrderedMap::new(),
             ctx: delta_ctx,
+            state_version: 0,
         }
     }
 
@@ -243,9 +263,11 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         }
         let delta_ctx = self.live_context();
         self.entries.clear();
+        self.state_version = self.state_version.wrapping_add(1);
         Self {
             entries: OrderedMap::new(),
             ctx: delta_ctx,
+            state_version: 0,
         }
     }
 
@@ -307,6 +329,7 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         let delta = Self {
             entries: OrderedMap::from_sorted_unique(raw_entries),
             ctx: delta_ctx,
+            state_version: 0,
         };
         (delta, complete)
     }
@@ -330,6 +353,7 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         Self {
             entries: delta_entries,
             ctx: self.ctx.difference(&shared_live),
+            state_version: 0,
         }
     }
 }
@@ -376,6 +400,7 @@ impl<K: Ord + Clone, V: Ord + Clone> JoinSemilattice for LwwMap<K, V> {
             }
             self.entries = OrderedMap::from_sorted_unique(merged);
             self.ctx.join(&other.ctx);
+            self.state_version = self.state_version.wrapping_add(1);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -423,6 +448,7 @@ impl<K: Ord + Clone, V: Ord + Clone> JoinSemilattice for LwwMap<K, V> {
             }
 
             self.ctx.join(&other.ctx);
+            self.state_version = self.state_version.wrapping_add(1);
         }
     }
 }
@@ -514,6 +540,7 @@ impl<K: Ord + WireAtom, V: WireAtom> WireDecode for LwwMap<K, V> {
         Ok(Self {
             entries: OrderedMap::from_sorted_unique(raw_entries),
             ctx,
+            state_version: 0,
         })
     }
 }

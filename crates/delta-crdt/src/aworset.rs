@@ -14,11 +14,20 @@ use crate::wire::{WireAtom, WireDecode, WireEncode, WireError, WireReader, WireT
 use crate::{CausalDigest, DeltaCrdt, JoinSemilattice};
 
 /// Add-Wins Observed-Remove Set (`AW-ORSet`) with zero-tombstone causal removals.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct AwOrSet<T: Ord> {
     entries: OrderedMap<T, Vec<Dot>>,
     ctx: CausalContext,
+    state_version: u64,
 }
+
+impl<T: Ord + PartialEq> PartialEq for AwOrSet<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.ctx == other.ctx
+    }
+}
+
+impl<T: Ord + Eq> Eq for AwOrSet<T> {}
 
 impl<T: Ord> Default for AwOrSet<T> {
     fn default() -> Self {
@@ -32,7 +41,19 @@ impl<T: Ord> AwOrSet<T> {
         Self {
             entries: OrderedMap::new(),
             ctx: CausalContext::new(),
+            state_version: 0,
         }
+    }
+
+    /// Returns the monotonic state version counter, bumped on every mutation or join.
+    pub const fn state_version(&self) -> u64 {
+        self.state_version
+    }
+
+    pub(crate) fn raw_entries(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&T, &[Dot])> + DoubleEndedIterator {
+        self.entries.iter().map(|(k, v)| (k, v.as_slice()))
     }
 
     /// Returns the number of live elements in the set.
@@ -74,7 +95,7 @@ impl<T: Ord> AwOrSet<T> {
         0
     }
 
-    fn live_context(&self) -> CausalContext {
+    pub(crate) fn live_context(&self) -> CausalContext {
         let dots: Vec<Dot> = self.entries.values().flatten().copied().collect();
         CausalContext::from_dot_set(dots)
     }
@@ -95,9 +116,11 @@ impl<T: Ord + Clone> AwOrSet<T> {
         let delta_ctx = CausalContext::from_dot_set(retired);
         let mut delta_entries = OrderedMap::with_capacity(1);
         delta_entries.insert(elem, vec![dot]);
+        self.state_version = self.state_version.wrapping_add(1);
         Ok(Self {
             entries: delta_entries,
             ctx: delta_ctx,
+            state_version: 0,
         })
     }
 
@@ -113,9 +136,11 @@ impl<T: Ord + Clone> AwOrSet<T> {
             return Self::bottom();
         };
         let delta_ctx = CausalContext::from_sorted_dots(&old_dots).unwrap_or_default();
+        self.state_version = self.state_version.wrapping_add(1);
         Self {
             entries: OrderedMap::new(),
             ctx: delta_ctx,
+            state_version: 0,
         }
     }
 
@@ -127,10 +152,68 @@ impl<T: Ord + Clone> AwOrSet<T> {
         }
         let delta_ctx = self.live_context();
         self.entries.clear();
+        self.state_version = self.state_version.wrapping_add(1);
         Self {
             entries: OrderedMap::new(),
             ctx: delta_ctx,
+            state_version: 0,
         }
+    }
+
+    /// Like [`DeltaCrdt::delta_since`], but carries live dots only up to a total
+    /// `weight` of `budget` (at least one unseen dot when any exist), returning
+    /// `(delta, complete)`.
+    ///
+    /// Live dots omitted from a chunk are excluded from `delta.ctx` so the peer
+    /// never mistakes them for removals; remaining budget pays for removal
+    /// intervals in canonical order.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn delta_since_bounded(
+        &self,
+        peer: &CausalDigest,
+        budget: usize,
+        weight: impl Fn(&T) -> usize,
+    ) -> (Self, bool) {
+        let my_live = self.live_context();
+        let mut raw_entries: Vec<(T, Vec<Dot>)> = Vec::new();
+        let mut included: Vec<Dot> = Vec::new();
+        let mut complete = true;
+        let mut used = 0usize;
+        for (elem, dots) in &self.entries {
+            let mut unseen: Vec<Dot> = Vec::new();
+            let item_w = weight(elem);
+            for &d in dots {
+                if peer.ctx.contains(d) {
+                    continue;
+                }
+                if used > 0 && used.saturating_add(item_w) > budget {
+                    complete = false;
+                    break;
+                }
+                used = used.saturating_add(item_w);
+                unseen.push(d);
+                included.push(d);
+            }
+            if !unseen.is_empty() {
+                raw_entries.push((elem.clone(), unseen));
+            }
+            if !complete {
+                break;
+            }
+        }
+        let full_ctx = crate::compute_causal_delta_ctx(&self.ctx, &my_live, peer);
+        let removals = full_ctx.difference(&my_live);
+        let allowance = budget.saturating_sub(used) / CausalContext::MAX_INTERVAL_WIRE_BYTES;
+        let floor = usize::from(included.is_empty());
+        let (removals, all_removals) = removals.take_intervals(allowance.max(floor));
+        complete &= all_removals;
+        let delta_ctx = CausalContext::from_dot_set(included).union(&removals);
+        let delta = Self {
+            entries: OrderedMap::from_sorted_unique(raw_entries),
+            ctx: delta_ctx,
+            state_version: 0,
+        };
+        (delta, complete)
     }
 
     /// Computes a sound delta given only a peer's observed [`CausalContext`].
@@ -156,6 +239,7 @@ impl<T: Ord + Clone> AwOrSet<T> {
         Self {
             entries: delta_entries,
             ctx: delta_ctx,
+            state_version: 0,
         }
     }
 }
@@ -216,6 +300,7 @@ impl<T: Ord + Clone> JoinSemilattice for AwOrSet<T> {
         }
 
         self.ctx.join(&other.ctx);
+        self.state_version = self.state_version.wrapping_add(1);
     }
 }
 
@@ -247,6 +332,7 @@ impl<T: Ord + Clone> DeltaCrdt for AwOrSet<T> {
         Self {
             entries: delta_entries,
             ctx: delta_ctx,
+            state_version: 0,
         }
     }
 }
@@ -315,6 +401,7 @@ impl<T: Ord + WireAtom> WireDecode for AwOrSet<T> {
         Ok(Self {
             entries: OrderedMap::from_sorted_unique(raw_entries),
             ctx,
+            state_version: 0,
         })
     }
 }
