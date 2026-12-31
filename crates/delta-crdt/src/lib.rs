@@ -39,6 +39,7 @@ extern crate alloc;
 pub mod aworset;
 pub mod buffer;
 pub mod context;
+pub mod doc;
 pub mod dot;
 pub mod fugue;
 pub mod hash;
@@ -53,6 +54,11 @@ pub mod wire;
 pub use aworset::AwOrSet;
 pub use buffer::{DEFAULT_MAX_BUFFER_ENTRIES, DeltaBuffer};
 pub use context::{CausalContext, ContextError};
+pub use doc::{
+    DocDigest, DocError, DocKind, DocMap, DocStabilityReport, DocStabilityTracker, MAX_DOC_DEPTH,
+    MAX_DOC_KEY_BYTES, MAX_DOC_PATH_BYTES, MAX_DOC_SET_ELEM_BYTES, MAX_DOC_TEXT_FIELDS,
+    MAX_DOC_VALUE_BYTES,
+};
 pub use dot::{Dot, ReplicaId};
 pub use fugue::{Fugue, FugueDigest, FugueError, FugueNode, Side};
 pub use hash::{Sha256, sha256, sha256_hex};

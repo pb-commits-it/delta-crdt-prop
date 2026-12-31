@@ -271,6 +271,34 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
         }
     }
 
+    /// Removes all locally observed keys matching `predicate` in a single linear
+    /// pass (`O(n log n)` worst case across all targets), returning the minimal
+    /// retirement delta.
+    #[must_use]
+    pub(crate) fn remove_where(&mut self, mut predicate: impl FnMut(&K) -> bool) -> Self {
+        let mut retired: Vec<Dot> = Vec::new();
+        self.entries.retain(|k, vals| {
+            if predicate(k) {
+                for &(dot, _) in vals.iter() {
+                    retired.push(dot);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if retired.is_empty() {
+            return Self::bottom();
+        }
+        let delta_ctx = CausalContext::from_dot_set(retired);
+        self.state_version = self.state_version.wrapping_add(1);
+        Self {
+            entries: OrderedMap::new(),
+            ctx: delta_ctx,
+            state_version: 0,
+        }
+    }
+
     /// Like [`DeltaCrdt::delta_since`], but carries `(dot, value)` entries
     /// only up to a total `weight` of `budget` (at least one entry),
     /// returning `(delta, complete)`. Use `|_, _| 1` to bound the entry count,

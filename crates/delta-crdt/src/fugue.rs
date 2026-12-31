@@ -112,6 +112,60 @@ pub struct FugueDigest {
     pub orphans: CausalContext,
 }
 
+impl FugueDigest {
+    /// Returns `true` iff all five digest contexts are empty.
+    pub fn is_empty(&self) -> bool {
+        self.ctx.is_empty()
+            && self.deleted.is_empty()
+            && self.pruned.is_empty()
+            && self.cleared_ro.is_empty()
+            && self.orphans.is_empty()
+    }
+
+    /// Encodes the digest body with an explicit `has_orphans` (`0 | 1`) flag so
+    /// it can be embedded inside composite messages without relying on EOF.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn encode_body_framed(&self, w: &mut WireWriter) -> Result<(), WireError> {
+        self.ctx.encode_body(w)?;
+        self.deleted.encode_body(w)?;
+        self.pruned.encode_body(w)?;
+        self.cleared_ro.encode_body(w)?;
+        if self.orphans.is_empty() {
+            w.write_u8(0)
+        } else {
+            w.write_u8(1)?;
+            self.orphans.encode_body(w)
+        }
+    }
+
+    /// Decodes a framed digest body written by [`Self::encode_body_framed`].
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn decode_body_framed(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let [ctx, deleted, pruned, cleared_ro] = decode_fugue_contexts(r)?;
+        let orphans = match r.read_u8()? {
+            0 => CausalContext::new(),
+            1 => {
+                let orphans = CausalContext::decode_body(r)?;
+                if orphans.is_empty()
+                    || !orphans.is_subset_of(&ctx)
+                    || !orphans.is_disjoint(&pruned)
+                {
+                    return Err(WireError::InvalidData);
+                }
+                orphans
+            }
+            _ => return Err(WireError::InvalidData),
+        };
+        Ok(Self {
+            ctx,
+            deleted,
+            pruned,
+            cleared_ro,
+            orphans,
+        })
+    }
+}
+
 impl WireEncode for FugueDigest {
     const WIRE_TAG: WireTag = WireTag::FugueDigest;
 
@@ -1104,6 +1158,37 @@ impl<T: Ord + Clone> Fugue<T> {
             cache: OrderCache::empty(),
             state_version: 0,
         })
+    }
+
+    /// Deletes all currently visible elements in `O(n log n)` worst case,
+    /// stripping payloads immediately, resetting the visible search hint, and
+    /// returning the minimal deletion delta (or bottom if already empty).
+    #[must_use]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn clear(&mut self) -> Self {
+        let removed = core::mem::take(&mut self.visible);
+        if removed.is_empty() {
+            return Self::bottom();
+        }
+        for &dot in &removed {
+            if let Some(node) = self.nodes.get_mut(&dot) {
+                node.value = None;
+            }
+        }
+        let del_ctx = CausalContext::from_dot_set(removed);
+        self.deleted = self.deleted.union(&del_ctx);
+        self.cache.hint = 0;
+        self.state_version = self.state_version.wrapping_add(1);
+        Self {
+            nodes: OrderedMap::new(),
+            ctx: CausalContext::new(),
+            deleted: del_ctx,
+            pruned: CausalContext::new(),
+            cleared_ro: CausalContext::new(),
+            visible: Vec::new(),
+            cache: OrderCache::empty(),
+            state_version: 0,
+        }
     }
 
     /// Runs decentralized 2-round causal-stability tombstone compaction against

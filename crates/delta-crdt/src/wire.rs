@@ -40,6 +40,12 @@ pub enum WireTag {
     StabilityReport = 0x08,
     /// Anti-entropy Merkle/digest negotiation and chunked delta transfer frame.
     SyncFrame = 0x09,
+    /// Nested composable CRDT document container.
+    DocMap = 0x0A,
+    /// Compact synchronization digest for [`crate::DocMap`].
+    DocDigest = 0x0B,
+    /// Authenticated per-replica causal-stability gossip report for [`crate::DocMap`].
+    DocStabilityReport = 0x0C,
 }
 
 impl WireTag {
@@ -56,6 +62,9 @@ impl WireTag {
             0x07 => Ok(Self::FugueDigest),
             0x08 => Ok(Self::StabilityReport),
             0x09 => Ok(Self::SyncFrame),
+            0x0A => Ok(Self::DocMap),
+            0x0B => Ok(Self::DocDigest),
+            0x0C => Ok(Self::DocStabilityReport),
             _ => Err(WireError::InvalidData),
         }
     }
@@ -64,7 +73,7 @@ impl WireTag {
     pub const fn is_crdt_state(self) -> bool {
         matches!(
             self,
-            Self::AwOrSet | Self::MvRegister | Self::LwwMap | Self::Fugue
+            Self::AwOrSet | Self::MvRegister | Self::LwwMap | Self::Fugue | Self::DocMap
         )
     }
 }
