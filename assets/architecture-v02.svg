@@ -90,7 +90,7 @@
   <text class="h3" x="766" y="206">DocMap (0x0A–0x0C)</text>
   <text class="body" x="766" y="224">LWW + Set + Text + Map</text>
   <text class="body" x="766" y="240">Bounded paths (d&lt;=16)</text>
-  <text class="mono" x="766" y="258">O(d·log n) overwrite</text>
+  <text class="mono" x="766" y="258">O(d·log n + m log n)</text>
   <text class="mono" x="766" y="272">2-round Doc GC</text>
 
   <!-- Arrows from Core to WASM & Sim -->
@@ -102,7 +102,7 @@
   <text class="h2" x="48" y="360">Compact WASM (default)</text>
   <rect class="badge-green" x="236" y="346" width="136" height="20" rx="5" />
   <text class="badge-text" x="246" y="360">&lt; 60 KiB Raw Gate</text>
-  <text class="mono" x="48" y="382">stable: 57,772 B (gzip 27,842 B) · MSRV: 60,457 B</text>
+  <text class="mono" x="48" y="382">stable: 57,620 B (gzip 27,529 B) · MSRV: 60,320 B</text>
   <text class="body" x="48" y="401">AW-ORSet · MV-Register · LWW-Map · Fugue · StabilityTracker</text>
   <text class="body" x="48" y="418">OP_CAPABILITIES (budget-exempt) · OP_MERKLE_DIGEST (full tree)</text>
   <text class="mono" x="48" y="438">64 MiB freelist · 1 MiB input cap · UnsupportedFeature (-11)</text>
@@ -111,7 +111,7 @@
   <text class="h2" x="512" y="360">Full WASM (--features full)</text>
   <rect class="badge-purple" x="716" y="346" width="216" height="20" rx="5" />
   <text class="badge-text" x="726" y="360">&lt;= 90 KiB stable / &lt;= 96 KiB MSRV</text>
-  <text class="mono" x="512" y="382">stable: 91,763 B (gzip 42,640 B) · MSRV: 94,599 B</text>
+  <text class="mono" x="512" y="382">stable: 91,758 B (gzip 42,630 B) · MSRV: 94,779 B</text>
   <text class="body" x="512" y="401">All compact ops + sync-slice (OP_DIGEST/DELTA_SINCE_BUCKETS)</text>
   <text class="body" x="512" y="418">DocMap + DocStabilityTracker (junk-path anti-starvation)</text>
   <text class="mono" x="512" y="438">In-place Snapshot · O(1) DeltaLog append · &gt;1 MiB segment replay</text>
@@ -125,7 +125,7 @@
   <text class="h2" x="48" y="520">ts/ — TypeScript SDK v0.2.0 (0 runtime deps, strict + erasableSyntaxOnly)</text>
   <text class="body" x="48" y="540">Auto-detects runtime.capabilities · DocMapHandle · DocStabilityTrackerHandle · DeltaLogAppender</text>
   <text class="body" x="48" y="558">SyncFrameCodec (0x09) + syncHandles (4-ary Probe + Ack continuation / compact fallback)</text>
-  <text class="mono" x="48" y="576">Strict UTF-16 validation · Transparent &gt;1 MiB log segment replay · 44 Node WASM tests</text>
+  <text class="mono" x="48" y="576">Strict UTF-16 validation · 2-pass verified &gt;1 MiB log replay · 50 Node WASM tests</text>
 
   <rect class="sim-box" x="652" y="496" width="296" height="96" />
   <text class="h2" x="668" y="520">crates/delta-crdt-sim</text>

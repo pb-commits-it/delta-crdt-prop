@@ -106,3 +106,30 @@ fn non_vacuity_rejects_zero_wire_cases_and_cli_exits_code_one() {
         "vacuous lattice-fuzz invocation must fail closed with exit code 1 (not 0 or usage error 2)"
     );
 }
+
+#[test]
+fn cli_rejects_invalid_peers_byzantine_and_percentages_with_exit_code_two() {
+    let bin = env!("CARGO_BIN_EXE_delta-crdt-sim");
+    let invalid_invocations: &[&[&str]] = &[
+        &["chaos-proof", "--peers", "1"],
+        &["chaos-proof", "--drop-pct", "101"],
+        &["chaos-proof", "--dup-pct", "150"],
+        &["byzantine-proof", "--peers", "3"],
+        &["byzantine-proof", "--peers", "4", "--byzantine", "0"],
+        &["byzantine-proof", "--peers", "4", "--byzantine", "3"],
+        &["byzantine-proof", "--drop-pct", "101"],
+        &["byzantine-proof", "--dup-pct", "101"],
+    ];
+    for args in invalid_invocations {
+        let status = Command::new(bin)
+            .args(*args)
+            .status()
+            .expect("spawn delta-crdt-sim");
+        assert_eq!(
+            status.code(),
+            Some(2),
+            "expected usage exit code 2 for args {args:?}, got {:?}",
+            status.code()
+        );
+    }
+}

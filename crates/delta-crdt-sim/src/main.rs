@@ -79,6 +79,22 @@ fn cmd_chaos_proof(args: &[String]) -> Result<ExitCode, String> {
         idx += 1;
     }
 
+    if cfg.peers < 2 {
+        return Err(format!("--peers must be >= 2 (got {})", cfg.peers));
+    }
+    if cfg.drop_pct > 100 {
+        return Err(format!(
+            "--drop-pct must be in 0..=100 (got {})",
+            cfg.drop_pct
+        ));
+    }
+    if cfg.dup_pct > 100 {
+        return Err(format!(
+            "--dup-pct must be in 0..=100 (got {})",
+            cfg.dup_pct
+        ));
+    }
+
     let t0 = Instant::now();
     let rep = run_chaos_proof(&cfg);
     let elapsed = t0.elapsed();
@@ -154,6 +170,33 @@ fn cmd_byzantine_proof(args: &[String]) -> Result<ExitCode, String> {
             other => return Err(format!("unknown option: {other}")),
         }
         idx += 1;
+    }
+
+    if cfg.peers < 4 {
+        return Err(format!(
+            "--peers must be >= 4 for byzantine-proof (got {})",
+            cfg.peers
+        ));
+    }
+    if cfg.byzantine_peers < 1 || cfg.byzantine_peers + 2 > cfg.peers {
+        return Err(format!(
+            "--byzantine must be in 1..={} for --peers {} (got {})",
+            cfg.peers - 2,
+            cfg.peers,
+            cfg.byzantine_peers
+        ));
+    }
+    if cfg.drop_pct > 100 {
+        return Err(format!(
+            "--drop-pct must be in 0..=100 (got {})",
+            cfg.drop_pct
+        ));
+    }
+    if cfg.dup_pct > 100 {
+        return Err(format!(
+            "--dup-pct must be in 0..=100 (got {})",
+            cfg.dup_pct
+        ));
     }
 
     let t0 = Instant::now();

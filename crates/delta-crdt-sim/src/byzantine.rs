@@ -13,8 +13,9 @@
 //!      `SyncSession` anti-entropy).
 //!   4. Post-join `Fugue` `right_origin` cycles formed from individually valid
 //!      deltas (excluded cleanly by Kahn combined-DAG with zero panics).
-//!   5. Spoofed or out-of-bucket `SyncFrame` packets injected into active
-//!      `SyncSession` state machines.
+//!   5. Spoofed `SyncFrame` packets (wrong target tag, forged `InSync` root,
+//!      unexpected `Probe`) injected into `SyncSession` state machines
+//!      (out-of-bucket slice validation is covered by `delta-crdt` integration tests).
 //!   6. Crash-restart cycles facing bit-flipped `Snapshot`s, tail-truncated
 //!      `DeltaLog`s checked against out-of-band anchors, corrupted frame
 //!      lengths in tolerant mode, and genuine torn-tail log recovery.
@@ -620,6 +621,7 @@ fn inject_spoofed_sync_frames(peer: &mut HonestPeer, spoofed_rejected: &mut u64)
         target: WireTag::DocMap,
         level: 4,
         entries: vec![(0, [0xAA; 32])],
+        max_chunk_bytes: None,
     };
     assert!(resp.step(&mut peer.doc, &spoof_probe).is_err());
     *spoofed_rejected += 1;

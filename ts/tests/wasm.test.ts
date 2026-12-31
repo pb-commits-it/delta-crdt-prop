@@ -964,3 +964,61 @@ test("DeltaLog larger than 1 MiB replays cleanly in bounded segments (strict and
     dstTolerant.free();
   }
 });
+
+test("syncHandles negotiates asymmetric maxChunkBytes in both directions with every frame bounded", async () => {
+  const rt = await loadFullRuntime();
+  const a = rt.createAwOrSet();
+  const b = rt.createAwOrSet();
+  try {
+    for (let i = 1; i <= 120; i++) {
+      const val = `item-${i}-${"v".repeat(32)}`;
+      a.insert(BigInt(i), val);
+      if (i <= 80) {
+        b.insert(BigInt(i), val);
+      }
+    }
+    for (let i = 200; i <= 230; i++) {
+      b.insert(BigInt(i), `peer-b-${i}-${"w".repeat(32)}`);
+    }
+
+    // Direction 1: 512 KiB initiator -> 1 KiB responder
+    const sizes1: number[] = [];
+    const probeChunkFields1: Array<number | undefined> = [];
+    const r1 = syncHandles(a, b, {
+      depth: 6,
+      maxChunkBytes: 512 * 1024,
+      targetMaxChunkBytes: 1024,
+      onFrame(_dir, bytes) {
+        sizes1.push(bytes.byteLength);
+        const f = SyncFrameCodec.decode(bytes);
+        if (f.kind === "probe") {
+          probeChunkFields1.push(f.maxChunkBytes);
+        }
+      },
+    });
+    assert.equal(r1.agreedMaxChunkBytes, 1024);
+    assert.ok(sizes1.length > 2);
+    assert.ok(sizes1.every((n) => n <= 1024));
+    assert.equal(probeChunkFields1[0], 1024);
+    for (let i = 1; i < probeChunkFields1.length; i++) {
+      assert.equal(probeChunkFields1[i], undefined);
+    }
+
+    // Direction 2: 1 KiB initiator -> 512 KiB responder
+    const sizes2: number[] = [];
+    const r2 = syncHandles(b, a, {
+      depth: 6,
+      maxChunkBytes: 1024,
+      targetMaxChunkBytes: 512 * 1024,
+      onFrame(_dir, bytes) {
+        sizes2.push(bytes.byteLength);
+      },
+    });
+    assert.equal(r2.agreedMaxChunkBytes, 1024);
+    assert.ok(sizes2.every((n) => n <= 1024));
+    assert.deepEqual(a.encode(), b.encode());
+  } finally {
+    a.free();
+    b.free();
+  }
+});

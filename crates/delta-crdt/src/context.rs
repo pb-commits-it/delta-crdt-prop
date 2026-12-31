@@ -332,6 +332,36 @@ impl CausalContext {
         true
     }
 
+    /// Merges multiple causal contexts in one allocation (`O(n log n)` worst case)
+    /// without repeated quadratic re-copying across batches.
+    pub(crate) fn union_many(ctxs: impl Iterator<Item = Self>) -> Self {
+        let mut all: Vec<(ReplicaId, u64, u64)> = Vec::new();
+        for c in ctxs {
+            all.extend(c.ranges);
+        }
+        if all.is_empty() {
+            return Self::new();
+        }
+        all.sort_unstable_by_key(|&(r, lo, _)| (r, lo));
+        let mut write = 0usize;
+        for read in 0..all.len() {
+            let next = all[read];
+            if write > 0 {
+                let last = &mut all[write - 1];
+                if last.0 == next.0 && next.1 <= last.2.saturating_add(1) {
+                    if next.2 > last.2 {
+                        last.2 = next.2;
+                    }
+                    continue;
+                }
+            }
+            all[write] = next;
+            write += 1;
+        }
+        all.truncate(write);
+        Self { ranges: all }
+    }
+
     /// Computes the set intersection `self ∩ other`.
     #[must_use]
     #[cfg_attr(target_arch = "wasm32", inline(never))]

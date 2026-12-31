@@ -55,6 +55,9 @@ pub const MAX_SYNC_CHUNK_BYTES: usize = 1024 * 1024;
 pub const MAX_NEGOTIATION_ROUNDS: u32 = 64;
 /// Default responder cap on `Hello` frames per session to bound CPU amplification.
 pub const DEFAULT_MAX_HELLOS_PER_SESSION: u32 = 4;
+/// Default cap on cumulative digest-slice payload bytes accepted per session
+/// across both initial `DigestSlice` and `Ack` slices (`16 MiB`).
+pub const DEFAULT_MAX_SESSION_SLICE_BYTES: usize = MAX_WIRE_BYTES;
 /// Worst-case wire overhead of a `DigestSlice` or slice-bearing `Ack` frame at
 /// depth 8 (`6(hdr) + 1(var) + 1(tag) + 1(depth) + 32(root) + 1(flags) +
 /// 10(part/seq) + 2(count) + 512(buckets) + 3(len) = 569 B`).
@@ -410,6 +413,27 @@ where
     /// Componentwise union of two digests.
     fn union_digests(a: &Self::Digest, b: &Self::Digest) -> Self::Digest;
 
+    /// Merges multiple disjoint-bucket digests into one canonical digest without
+    /// quadratic per-batch re-copying.
+    fn merge_digests(mut digests: Vec<Self::Digest>) -> Option<Self::Digest> {
+        if digests.is_empty() {
+            return None;
+        }
+        while digests.len() > 1 {
+            let mut next = Vec::with_capacity(digests.len().div_ceil(2));
+            let mut it = digests.into_iter();
+            while let Some(a) = it.next() {
+                if let Some(b) = it.next() {
+                    next.push(Self::union_digests(&a, &b));
+                } else {
+                    next.push(a);
+                }
+            }
+            digests = next;
+        }
+        digests.pop()
+    }
+
     /// Returns `true` iff every replica present in `digest` routes into `buckets`.
     fn digest_all_replicas_in_buckets(digest: &Self::Digest, depth: u8, buckets: &[u16]) -> bool;
 
@@ -447,6 +471,22 @@ fn causal_digest_union(a: &CausalDigest, b: &CausalDigest) -> CausalDigest {
     }
 }
 
+fn causal_digest_union_many(digests: Vec<CausalDigest>) -> Option<CausalDigest> {
+    if digests.is_empty() {
+        return None;
+    }
+    let mut ctxs = Vec::with_capacity(digests.len());
+    let mut lives = Vec::with_capacity(digests.len());
+    for d in digests {
+        ctxs.push(d.ctx);
+        lives.push(d.live);
+    }
+    Some(CausalDigest {
+        ctx: CausalContext::union_many(ctxs.into_iter()),
+        live: CausalContext::union_many(lives.into_iter()),
+    })
+}
+
 fn causal_digest_in_buckets(d: &CausalDigest, depth: u8, buckets: &[u16]) -> bool {
     d.ctx.all_replicas_in_buckets(depth, buckets) && d.live.all_replicas_in_buckets(depth, buckets)
 }
@@ -475,6 +515,10 @@ impl<T: Ord + Clone + WireAtom + SyncWeight> SyncableCrdt for AwOrSet<T> {
 
     fn union_digests(a: &CausalDigest, b: &CausalDigest) -> CausalDigest {
         causal_digest_union(a, b)
+    }
+
+    fn merge_digests(digests: Vec<CausalDigest>) -> Option<CausalDigest> {
+        causal_digest_union_many(digests)
     }
 
     fn digest_all_replicas_in_buckets(digest: &CausalDigest, depth: u8, buckets: &[u16]) -> bool {
@@ -526,6 +570,10 @@ impl<T: Ord + Clone + WireAtom + SyncWeight> SyncableCrdt for MvRegister<T> {
         causal_digest_union(a, b)
     }
 
+    fn merge_digests(digests: Vec<CausalDigest>) -> Option<CausalDigest> {
+        causal_digest_union_many(digests)
+    }
+
     fn digest_all_replicas_in_buckets(digest: &CausalDigest, depth: u8, buckets: &[u16]) -> bool {
         causal_digest_in_buckets(digest, depth, buckets)
     }
@@ -575,6 +623,10 @@ impl<K: Ord + Clone + WireAtom + SyncWeight, V: Ord + Clone + WireAtom + SyncWei
 
     fn union_digests(a: &CausalDigest, b: &CausalDigest) -> CausalDigest {
         causal_digest_union(a, b)
+    }
+
+    fn merge_digests(digests: Vec<CausalDigest>) -> Option<CausalDigest> {
+        causal_digest_union_many(digests)
     }
 
     fn digest_all_replicas_in_buckets(digest: &CausalDigest, depth: u8, buckets: &[u16]) -> bool {
@@ -681,6 +733,32 @@ impl<T: Ord + Clone + WireAtom + SyncWeight> SyncableCrdt for Fugue<T> {
             cleared_ro: a.cleared_ro.union(&b.cleared_ro),
             orphans: a.orphans.union(&b.orphans),
         }
+    }
+
+    fn merge_digests(digests: Vec<FugueDigest>) -> Option<FugueDigest> {
+        if digests.is_empty() {
+            return None;
+        }
+        let n = digests.len();
+        let mut ctxs = Vec::with_capacity(n);
+        let mut dels = Vec::with_capacity(n);
+        let mut pruneds = Vec::with_capacity(n);
+        let mut cleareds = Vec::with_capacity(n);
+        let mut orphans = Vec::with_capacity(n);
+        for d in digests {
+            ctxs.push(d.ctx);
+            dels.push(d.deleted);
+            pruneds.push(d.pruned);
+            cleareds.push(d.cleared_ro);
+            orphans.push(d.orphans);
+        }
+        Some(FugueDigest {
+            ctx: CausalContext::union_many(ctxs.into_iter()),
+            deleted: CausalContext::union_many(dels.into_iter()),
+            pruned: CausalContext::union_many(pruneds.into_iter()),
+            cleared_ro: CausalContext::union_many(cleareds.into_iter()),
+            orphans: CausalContext::union_many(orphans.into_iter()),
+        })
     }
 
     fn digest_all_replicas_in_buckets(digest: &FugueDigest, depth: u8, buckets: &[u16]) -> bool {
@@ -825,6 +903,9 @@ pub enum SyncFrame {
         level: u8,
         /// Strictly ascending `(pos, hash)` pairs at `level`.
         entries: Vec<(u16, [u8; 32])>,
+        /// Responder's negotiated `min(hello.max_chunk_bytes, responder.max_chunk_bytes)`
+        /// carried on the first reply to `Hello`; `None` on subsequent probes.
+        max_chunk_bytes: Option<usize>,
     },
     /// `0x04`: Initiator request for Responder's digest restricted to `buckets`.
     RequestSlice {
@@ -901,6 +982,56 @@ impl SyncFrame {
             | Self::DeltaChunk { target, .. }
             | Self::Ack { target, .. }
             | Self::PullSlice { target, .. } => *target,
+        }
+    }
+
+    /// Computes the exact canonical `DCRD` v1 encoded wire length of this frame
+    /// in bytes without allocating.
+    pub fn encoded_len(&self) -> usize {
+        // 6-byte DCRD header + 1-byte variant + 1-byte target = 8 bytes
+        match self {
+            Self::Hello {
+                max_chunk_bytes, ..
+            } => 41 + uleb_len(*max_chunk_bytes as u64),
+            Self::InSync { .. } => 40,
+            Self::Probe {
+                entries,
+                max_chunk_bytes,
+                ..
+            } => {
+                let mut n = 10 + uleb_len(entries.len() as u64);
+                for &(pos, _) in entries {
+                    n += uleb_len(u64::from(pos)) + 32;
+                }
+                if let Some(mc) = max_chunk_bytes {
+                    n += uleb_len(*mc as u64);
+                }
+                n
+            }
+            Self::RequestSlice { buckets, .. } => {
+                let mut n = 9 + uleb_len(buckets.len() as u64);
+                for &b in buckets {
+                    n += uleb_len(u64::from(b));
+                }
+                n
+            }
+            Self::DigestSlice {
+                part,
+                buckets,
+                digest_bytes,
+                ..
+            } => slice_frame_overhead(buckets, *part, digest_bytes.len()) + digest_bytes.len(),
+            Self::DeltaChunk {
+                seq, delta_bytes, ..
+            } => delta_chunk_overhead(*seq, delta_bytes.len()) + delta_bytes.len(),
+            Self::Ack { seq, slice, .. } => match slice {
+                None => 41 + uleb_len(*seq),
+                Some(s) => {
+                    slice_frame_overhead(&s.buckets, *seq, s.digest_bytes.len())
+                        + s.digest_bytes.len()
+                }
+            },
+            Self::PullSlice { next_part, .. } => 40 + uleb_len(*next_part),
         }
     }
 }
@@ -983,11 +1114,21 @@ impl WireEncode for SyncFrame {
                 w.write_u8(target as u8)?;
                 w.write_raw_bytes(root_hash)
             }
-            Self::Probe { level, entries, .. } => {
+            Self::Probe {
+                level,
+                entries,
+                max_chunk_bytes,
+                ..
+            } => {
                 validate_depth_wire(*level)?;
                 let max_pos = 1usize << *level;
                 if entries.is_empty() || entries.len() > max_pos {
                     return Err(WireError::InvalidData);
+                }
+                if let Some(mc) = *max_chunk_bytes {
+                    if !(MIN_SYNC_CHUNK_BYTES..=MAX_SYNC_CHUNK_BYTES).contains(&mc) {
+                        return Err(WireError::InvalidData);
+                    }
                 }
                 let mut prev: Option<u16> = None;
                 for &(pos, _) in entries {
@@ -1009,7 +1150,13 @@ impl WireEncode for SyncFrame {
                     w.write_u64(u64::from(pos))?;
                     w.write_raw_bytes(&hash)?;
                 }
-                Ok(())
+                match *max_chunk_bytes {
+                    None => w.write_u8(0),
+                    Some(mc) => {
+                        w.write_u8(1)?;
+                        w.write_u64(mc as u64)
+                    }
+                }
             }
             Self::RequestSlice { depth, buckets, .. } => {
                 w.write_u8(VARIANT_REQUEST_SLICE)?;
@@ -1149,10 +1296,23 @@ impl WireDecode for SyncFrame {
                     let hash = r.read_fixed_32()?;
                     entries.push((pos, hash));
                 }
+                let max_chunk_bytes = match r.read_u8()? {
+                    0 => None,
+                    1 => {
+                        let raw_chunk = r.read_u64()?;
+                        let mc = usize::try_from(raw_chunk).map_err(|_| WireError::InvalidData)?;
+                        if !(MIN_SYNC_CHUNK_BYTES..=MAX_SYNC_CHUNK_BYTES).contains(&mc) {
+                            return Err(WireError::InvalidData);
+                        }
+                        Some(mc)
+                    }
+                    _ => return Err(WireError::InvalidData),
+                };
                 Ok(Self::Probe {
                     target,
                     level,
                     entries,
+                    max_chunk_bytes,
                 })
             }
             VARIANT_REQUEST_SLICE => {
@@ -1272,6 +1432,9 @@ pub struct SyncConfig {
     pub max_chunk_bytes: usize,
     /// Maximum `Hello` frames accepted by a responder within one session.
     pub max_hellos_per_session: u32,
+    /// Maximum cumulative digest-slice payload bytes accepted in one session
+    /// across both initial `DigestSlice` and `Ack` slices (`1..=16 MiB`).
+    pub max_session_slice_bytes: usize,
 }
 
 impl Default for SyncConfig {
@@ -1280,6 +1443,7 @@ impl Default for SyncConfig {
             depth: DEFAULT_MERKLE_DEPTH,
             max_chunk_bytes: 512 * 1024,
             max_hellos_per_session: DEFAULT_MAX_HELLOS_PER_SESSION,
+            max_session_slice_bytes: DEFAULT_MAX_SESSION_SLICE_BYTES,
         }
     }
 }
@@ -1290,6 +1454,9 @@ impl SyncConfig {
             return Err(SyncError::InvalidDepth);
         }
         if !(MIN_SYNC_CHUNK_BYTES..=MAX_SYNC_CHUNK_BYTES).contains(&self.max_chunk_bytes) {
+            return Err(SyncError::InvalidChunkSize);
+        }
+        if self.max_session_slice_bytes == 0 || self.max_session_slice_bytes > MAX_WIRE_BYTES {
             return Err(SyncError::InvalidChunkSize);
         }
         Ok(())
@@ -1444,6 +1611,22 @@ where
     Ok(queue)
 }
 
+fn expand_to_leaves(nodes: &[u16], level: u8, depth: u8) -> Vec<u16> {
+    if level >= depth {
+        return nodes.to_vec();
+    }
+    let shift = depth - level;
+    let fanout = 1u16 << shift;
+    let mut out = Vec::with_capacity(nodes.len() * usize::from(fanout));
+    for &pos in nodes {
+        let base = pos << shift;
+        for c in 0..fanout {
+            out.push(base + c);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 struct SliceReassembler<D> {
     depth: u8,
@@ -1455,7 +1638,7 @@ struct SliceReassembler<D> {
     in_progress_bucket: Option<u16>,
     expected_part: u64,
     part_buf: Vec<u8>,
-    accumulated: Option<D>,
+    batches: Vec<D>,
 }
 
 impl<D: WireDecode> SliceReassembler<D> {
@@ -1475,7 +1658,7 @@ impl<D: WireDecode> SliceReassembler<D> {
             in_progress_bucket: None,
             expected_part: 0,
             part_buf: Vec::new(),
-            accumulated: None,
+            batches: Vec::new(),
         }
     }
 
@@ -1489,6 +1672,8 @@ impl<D: WireDecode> SliceReassembler<D> {
         part: u64,
         buckets: &[u16],
         digest_bytes: &[u8],
+        session_slice_bytes: &mut usize,
+        max_session_slice_bytes: usize,
     ) -> Result<bool, SyncError> {
         if depth != self.depth {
             return Err(SyncError::InvalidDepth);
@@ -1512,6 +1697,13 @@ impl<D: WireDecode> SliceReassembler<D> {
                 }
             }
         }
+        let next_session_bytes = session_slice_bytes
+            .checked_add(digest_bytes.len())
+            .ok_or(SyncError::Wire(WireError::PayloadTooLarge))?;
+        if next_session_bytes > max_session_slice_bytes {
+            return Err(SyncError::Wire(WireError::PayloadTooLarge));
+        }
+        *session_slice_bytes = next_session_bytes;
 
         let complete_raw = if let Some(active_bucket) = self.in_progress_bucket {
             if buckets.len() != 1 || buckets[0] != active_bucket || part != self.expected_part {
@@ -1564,10 +1756,7 @@ impl<D: WireDecode> SliceReassembler<D> {
         if !T::digest_all_replicas_in_buckets(&decoded, depth, buckets) {
             return Err(SyncError::InvalidSlice);
         }
-        self.accumulated = Some(match self.accumulated.take() {
-            None => decoded,
-            Some(prev) => T::union_digests(&prev, &decoded),
-        });
+        self.batches.push(decoded);
 
         if more_batches {
             Ok(false)
@@ -1584,8 +1773,8 @@ impl<D: WireDecode> SliceReassembler<D> {
         }
     }
 
-    fn finish(self) -> Result<(Vec<u16>, D), SyncError> {
-        let digest = self.accumulated.ok_or(SyncError::InvalidSlice)?;
+    fn finish<T: SyncableCrdt<Digest = D>>(self) -> Result<(Vec<u16>, D), SyncError> {
+        let digest = T::merge_digests(self.batches).ok_or(SyncError::InvalidSlice)?;
         Ok((self.covered_buckets, digest))
     }
 }
@@ -1654,10 +1843,12 @@ where
     T::Digest: WireEncode + WireDecode,
 {
     cfg: SyncConfig,
+    agreed_max_chunk: usize,
     state: SessionState<T::Digest>,
     cache: MerkleCache,
     negotiation_rounds: u32,
     slice_frames: usize,
+    slice_bytes_received: usize,
     delta_chunks: usize,
     hellos_seen: u32,
     in_sync_fast_path: bool,
@@ -1672,10 +1863,12 @@ where
         cfg.validate()?;
         Ok(Self {
             cfg,
+            agreed_max_chunk: cfg.max_chunk_bytes,
             state: SessionState::InitReady,
             cache: MerkleCache::new(),
             negotiation_rounds: 0,
             slice_frames: 0,
+            slice_bytes_received: 0,
             delta_chunks: 0,
             hellos_seen: 0,
             in_sync_fast_path: false,
@@ -1687,14 +1880,26 @@ where
         cfg.validate()?;
         Ok(Self {
             cfg,
+            agreed_max_chunk: cfg.max_chunk_bytes,
             state: SessionState::RespIdle,
             cache: MerkleCache::new(),
             negotiation_rounds: 0,
             slice_frames: 0,
+            slice_bytes_received: 0,
             delta_chunks: 0,
             hellos_seen: 0,
             in_sync_fast_path: false,
         })
+    }
+
+    /// Returns the negotiated maximum frame byte size active for this session.
+    pub const fn agreed_max_chunk_bytes(&self) -> usize {
+        self.agreed_max_chunk
+    }
+
+    /// Returns cumulative digest-slice payload bytes accepted in this session.
+    pub const fn slice_bytes_received(&self) -> usize {
+        self.slice_bytes_received
     }
 
     /// Returns `true` when the session has completed cleanly.
@@ -1823,7 +2028,7 @@ where
         if self.delta_chunks >= max_delta_chunks {
             return Err(SyncError::ChunkLimitExceeded);
         }
-        let agreed_max_chunk = self.cfg.max_chunk_bytes;
+        let agreed_max_chunk = self.agreed_max_chunk;
         let max_overhead = delta_chunk_overhead(seq, agreed_max_chunk);
         if max_overhead >= agreed_max_chunk {
             return Err(SyncError::InvalidChunkSize);
@@ -1872,8 +2077,12 @@ where
         if incoming.target() != T::WIRE_TAG {
             return Err(SyncError::TagMismatch);
         }
+        if incoming.encoded_len() > self.agreed_max_chunk {
+            return Err(SyncError::InvalidChunkSize);
+        }
         let depth = self.cfg.depth;
-        let max_slice_frames = derive_max_slice_frames(self.cfg.max_chunk_bytes);
+        let max_slice_frames = derive_max_slice_frames(self.agreed_max_chunk);
+        let max_session_slice_bytes = self.cfg.max_session_slice_bytes;
 
         match &mut self.state {
             SessionState::InitWaitHelloReply { my_root } => {
@@ -1889,7 +2098,24 @@ where
                         };
                         Ok(None)
                     }
-                    SyncFrame::Probe { level, entries, .. } => {
+                    SyncFrame::Probe {
+                        level,
+                        entries,
+                        max_chunk_bytes,
+                        ..
+                    } => {
+                        let Some(peer_agreed) = *max_chunk_bytes else {
+                            return Err(SyncError::ProtocolViolation);
+                        };
+                        if !(MIN_SYNC_CHUNK_BYTES..=self.cfg.max_chunk_bytes).contains(&peer_agreed)
+                        {
+                            return Err(SyncError::InvalidChunkSize);
+                        }
+                        if incoming.encoded_len() > peer_agreed {
+                            return Err(SyncError::InvalidChunkSize);
+                        }
+                        self.agreed_max_chunk = peer_agreed;
+
                         let expected_level = PROBE_STRIDE.min(depth);
                         if *level != expected_level {
                             return Err(SyncError::ProtocolViolation);
@@ -1935,7 +2161,7 @@ where
                                 Vec::with_capacity(diffs.len() * usize::from(fanout));
                             let mut sent_pos =
                                 Vec::with_capacity(diffs.len() * usize::from(fanout));
-                            for parent in diffs {
+                            for &parent in &diffs {
                                 let base = parent << stride;
                                 for c in 0..fanout {
                                     let child = base + c;
@@ -1945,6 +2171,26 @@ where
                                     next_entries.push((child, h));
                                     sent_pos.push(child);
                                 }
+                            }
+                            let probe_frame = SyncFrame::Probe {
+                                target: T::WIRE_TAG,
+                                level: next_level,
+                                entries: next_entries,
+                                max_chunk_bytes: None,
+                            };
+                            if probe_frame.encoded_len() > self.agreed_max_chunk {
+                                let leaf_buckets = expand_to_leaves(&diffs, *level, depth);
+                                self.state = SessionState::InitWaitInitialSlice {
+                                    my_root,
+                                    allowed_buckets: leaf_buckets.clone(),
+                                    exact_required: true,
+                                    reassembler: None,
+                                };
+                                return Ok(Some(SyncFrame::RequestSlice {
+                                    target: T::WIRE_TAG,
+                                    depth,
+                                    buckets: leaf_buckets,
+                                }));
                             }
                             if next_level == depth {
                                 self.state = SessionState::InitWaitInitialSlice {
@@ -1960,11 +2206,7 @@ where
                                     last_sent: sent_pos,
                                 };
                             }
-                            Ok(Some(SyncFrame::Probe {
-                                target: T::WIRE_TAG,
-                                level: next_level,
-                                entries: next_entries,
-                            }))
+                            Ok(Some(probe_frame))
                         }
                     }
                     _ => Err(SyncError::ProtocolViolation),
@@ -1978,9 +2220,85 @@ where
                 let my_root = *my_root;
                 let last_level = *last_level;
                 let last_sent = last_sent.clone();
-                let SyncFrame::Probe { level, entries, .. } = incoming else {
+                if let SyncFrame::DigestSlice {
+                    depth: s_depth,
+                    root_hash,
+                    more_batches,
+                    more_parts,
+                    part,
+                    buckets,
+                    digest_bytes,
+                    ..
+                } = incoming
+                {
+                    if *s_depth != depth {
+                        return Err(SyncError::InvalidDepth);
+                    }
+                    self.slice_frames += 1;
+                    if self.slice_frames > max_slice_frames {
+                        return Err(SyncError::ChunkLimitExceeded);
+                    }
+                    let allowed_buckets = expand_to_leaves(&last_sent, last_level, depth);
+                    let mut reasm = SliceReassembler::new(
+                        depth,
+                        *root_hash,
+                        Some(allowed_buckets.clone()),
+                        false,
+                    );
+                    let done = reasm.push::<T>(
+                        *s_depth,
+                        *root_hash,
+                        *more_batches,
+                        *more_parts,
+                        *part,
+                        buckets,
+                        digest_bytes,
+                        &mut self.slice_bytes_received,
+                        max_session_slice_bytes,
+                    )?;
+                    if !done {
+                        self.state = SessionState::InitWaitInitialSlice {
+                            my_root,
+                            allowed_buckets,
+                            exact_required: false,
+                            reassembler: Some(reasm),
+                        };
+                        let next_part = if *more_parts { *part + 1 } else { 0 };
+                        return Ok(Some(SyncFrame::PullSlice {
+                            target: T::WIRE_TAG,
+                            next_part,
+                            root_hash: my_root,
+                        }));
+                    }
+                    let peer_root = reasm.root_hash;
+                    let (covered, peer_slice) = reasm.finish::<T>()?;
+                    let my_digest = state.digest();
+                    let peer_digest = T::union_digests(
+                        &T::exclude_digest_buckets(&my_digest, depth, &covered),
+                        &peer_slice,
+                    );
+                    let recon_root = T::merkle_of_digest(depth, &peer_digest)?.root();
+                    if recon_root != peer_root {
+                        return Err(SyncError::DigestRootMismatch);
+                    }
+                    let max_delta_chunks =
+                        derive_max_delta_chunks(state.sync_weight(), self.agreed_max_chunk);
+                    let frame =
+                        self.emit_delta_chunk(state, my_root, peer_digest, 1, max_delta_chunks)?;
+                    return Ok(Some(frame));
+                }
+                let SyncFrame::Probe {
+                    level,
+                    entries,
+                    max_chunk_bytes,
+                    ..
+                } = incoming
+                else {
                     return Err(SyncError::ProtocolViolation);
                 };
+                if max_chunk_bytes.is_some() {
+                    return Err(SyncError::ProtocolViolation);
+                }
                 let expected_level = (last_level + PROBE_STRIDE).min(depth);
                 if *level != expected_level || entries.is_empty() {
                     return Err(SyncError::ProtocolViolation);
@@ -2029,7 +2347,7 @@ where
                     let fanout = 1u16 << stride;
                     let mut next_entries = Vec::with_capacity(diffs.len() * usize::from(fanout));
                     let mut sent_pos = Vec::with_capacity(diffs.len() * usize::from(fanout));
-                    for parent in diffs {
+                    for &parent in &diffs {
                         let base = parent << stride;
                         for c in 0..fanout {
                             let child = base + c;
@@ -2039,6 +2357,26 @@ where
                             next_entries.push((child, h));
                             sent_pos.push(child);
                         }
+                    }
+                    let probe_frame = SyncFrame::Probe {
+                        target: T::WIRE_TAG,
+                        level: next_level,
+                        entries: next_entries,
+                        max_chunk_bytes: None,
+                    };
+                    if probe_frame.encoded_len() > self.agreed_max_chunk {
+                        let leaf_buckets = expand_to_leaves(&diffs, *level, depth);
+                        self.state = SessionState::InitWaitInitialSlice {
+                            my_root,
+                            allowed_buckets: leaf_buckets.clone(),
+                            exact_required: true,
+                            reassembler: None,
+                        };
+                        return Ok(Some(SyncFrame::RequestSlice {
+                            target: T::WIRE_TAG,
+                            depth,
+                            buckets: leaf_buckets,
+                        }));
                     }
                     if next_level == depth {
                         self.state = SessionState::InitWaitInitialSlice {
@@ -2054,11 +2392,7 @@ where
                             last_sent: sent_pos,
                         };
                     }
-                    Ok(Some(SyncFrame::Probe {
-                        target: T::WIRE_TAG,
-                        level: next_level,
-                        entries: next_entries,
-                    }))
+                    Ok(Some(probe_frame))
                 }
             }
             SessionState::InitWaitInitialSlice {
@@ -2104,6 +2438,8 @@ where
                     *part,
                     buckets,
                     digest_bytes,
+                    &mut self.slice_bytes_received,
+                    max_session_slice_bytes,
                 )?;
                 if !done {
                     let next_part = if *more_parts { *part + 1 } else { 0 };
@@ -2117,7 +2453,7 @@ where
                     return Err(SyncError::ProtocolViolation);
                 };
                 let peer_root = finished.root_hash;
-                let (covered, peer_slice) = finished.finish()?;
+                let (covered, peer_slice) = finished.finish::<T>()?;
                 let my_digest = state.digest();
                 let peer_digest = T::union_digests(
                     &T::exclude_digest_buckets(&my_digest, depth, &covered),
@@ -2128,7 +2464,7 @@ where
                     return Err(SyncError::DigestRootMismatch);
                 }
                 let max_delta_chunks =
-                    derive_max_delta_chunks(state.sync_weight(), self.cfg.max_chunk_bytes);
+                    derive_max_delta_chunks(state.sync_weight(), self.agreed_max_chunk);
                 let frame =
                     self.emit_delta_chunk(state, my_root, peer_digest, 1, max_delta_chunks)?;
                 Ok(Some(frame))
@@ -2145,6 +2481,7 @@ where
                 let sent_seq = *sent_seq;
                 let sent_complete = *sent_complete;
                 let max_delta_chunks = *max_delta_chunks;
+                let ack_slice_cap = max_slice_frames.saturating_add(max_delta_chunks);
 
                 let finished = match incoming {
                     SyncFrame::Ack {
@@ -2172,7 +2509,7 @@ where
                             return Err(SyncError::InvalidDepth);
                         }
                         self.slice_frames += 1;
-                        if self.slice_frames > max_slice_frames {
+                        if self.slice_frames > ack_slice_cap {
                             return Err(SyncError::ChunkLimitExceeded);
                         }
                         let mut reasm = SliceReassembler::new(depth, *root_hash, None, false);
@@ -2184,6 +2521,8 @@ where
                             0,
                             &ack_slice.buckets,
                             &ack_slice.digest_bytes,
+                            &mut self.slice_bytes_received,
+                            max_session_slice_bytes,
                         )?;
                         if !done {
                             *reassembler = Some(reasm);
@@ -2213,7 +2552,7 @@ where
                             return Err(SyncError::ProtocolViolation);
                         };
                         self.slice_frames += 1;
-                        if self.slice_frames > max_slice_frames {
+                        if self.slice_frames > ack_slice_cap {
                             return Err(SyncError::ChunkLimitExceeded);
                         }
                         let done = reasm.push::<T>(
@@ -2224,6 +2563,8 @@ where
                             *part,
                             buckets,
                             digest_bytes,
+                            &mut self.slice_bytes_received,
+                            max_session_slice_bytes,
                         )?;
                         if !done {
                             let next_part = if *more_parts { *part + 1 } else { 0 };
@@ -2242,7 +2583,7 @@ where
                 };
 
                 let ack_root = finished.root_hash;
-                let (touched, touched_slice) = finished.finish()?;
+                let (touched, touched_slice) = finished.finish::<T>()?;
                 let new_peer_digest = T::union_digests(
                     &T::exclude_digest_buckets(peer_digest, depth, &touched),
                     &touched_slice,
@@ -2294,8 +2635,13 @@ where
             }
             let agreed_depth = *depth;
             let agreed_max_chunk = (*max_chunk_bytes).min(self.cfg.max_chunk_bytes);
+            if incoming.encoded_len() > self.cfg.max_chunk_bytes {
+                return Err(SyncError::InvalidChunkSize);
+            }
+            self.agreed_max_chunk = agreed_max_chunk;
             self.bump_negotiation()?;
             self.slice_frames = 0;
+            self.slice_bytes_received = 0;
             self.delta_chunks = 0;
             self.in_sync_fast_path = false;
 
@@ -2337,7 +2683,12 @@ where
                 target: T::WIRE_TAG,
                 level: probe_level,
                 entries,
+                max_chunk_bytes: Some(agreed_max_chunk),
             }));
+        }
+
+        if incoming.encoded_len() > self.agreed_max_chunk {
+            return Err(SyncError::InvalidChunkSize);
         }
 
         match &mut self.state {
@@ -2351,9 +2702,69 @@ where
                 let agreed_max_chunk = *agreed_max_chunk;
                 let last_level = *last_level;
                 let last_sent = last_sent.clone();
-                let SyncFrame::Probe { level, entries, .. } = incoming else {
+                if let SyncFrame::RequestSlice { depth, buckets, .. } = incoming {
+                    if *depth != agreed_depth {
+                        return Err(SyncError::InvalidDepth);
+                    }
+                    if buckets.is_empty() || bucket_bitset(agreed_depth, buckets).is_none() {
+                        return Err(SyncError::InvalidSlice);
+                    }
+                    let allowed_buckets = expand_to_leaves(&last_sent, last_level, agreed_depth);
+                    for &b in buckets {
+                        if allowed_buckets.binary_search(&b).is_err() {
+                            return Err(SyncError::InvalidSlice);
+                        }
+                    }
+                    self.bump_negotiation()?;
+                    let my_root = cache.get_or_build(state, agreed_depth)?.root();
+                    let full_digest = state.digest();
+                    let mut queue = split_slice_batches::<T>(
+                        &full_digest,
+                        agreed_depth,
+                        buckets,
+                        agreed_max_chunk,
+                        None,
+                    )?;
+                    let first = queue.pop_front().ok_or(SyncError::InvalidSlice)?;
+                    self.slice_frames += 1;
+                    if queue.is_empty() {
+                        self.state = SessionState::RespWaitDeltaChunk {
+                            agreed_depth,
+                            agreed_max_chunk,
+                            expected_seq: 1,
+                        };
+                    } else {
+                        self.state = SessionState::RespSendingSlices {
+                            agreed_depth,
+                            agreed_max_chunk,
+                            root_hash: my_root,
+                            next_delta_seq: 1,
+                            queue,
+                        };
+                    }
+                    return Ok(Some(SyncFrame::DigestSlice {
+                        target: T::WIRE_TAG,
+                        depth: agreed_depth,
+                        root_hash: my_root,
+                        more_batches: first.more_batches,
+                        more_parts: first.more_parts,
+                        part: first.part,
+                        buckets: first.buckets,
+                        digest_bytes: first.digest_bytes,
+                    }));
+                }
+                let SyncFrame::Probe {
+                    level,
+                    entries,
+                    max_chunk_bytes,
+                    ..
+                } = incoming
+                else {
                     return Err(SyncError::ProtocolViolation);
                 };
+                if max_chunk_bytes.is_some() {
+                    return Err(SyncError::ProtocolViolation);
+                }
                 let expected_level = (last_level + PROBE_STRIDE).min(agreed_depth);
                 if *level != expected_level || entries.is_empty() {
                     return Err(SyncError::ProtocolViolation);
@@ -2427,7 +2838,7 @@ where
                     let fanout = 1u16 << stride;
                     let mut next_entries = Vec::with_capacity(diffs.len() * usize::from(fanout));
                     let mut sent_pos = Vec::with_capacity(diffs.len() * usize::from(fanout));
-                    for parent in diffs {
+                    for &parent in &diffs {
                         let base = parent << stride;
                         for c in 0..fanout {
                             let child = base + c;
@@ -2437,6 +2848,50 @@ where
                             next_entries.push((child, h));
                             sent_pos.push(child);
                         }
+                    }
+                    let probe_frame = SyncFrame::Probe {
+                        target: T::WIRE_TAG,
+                        level: next_level,
+                        entries: next_entries,
+                        max_chunk_bytes: None,
+                    };
+                    if probe_frame.encoded_len() > agreed_max_chunk {
+                        let leaf_buckets = expand_to_leaves(&diffs, *level, agreed_depth);
+                        let full_digest = state.digest();
+                        let mut queue = split_slice_batches::<T>(
+                            &full_digest,
+                            agreed_depth,
+                            &leaf_buckets,
+                            agreed_max_chunk,
+                            None,
+                        )?;
+                        let first = queue.pop_front().ok_or(SyncError::InvalidSlice)?;
+                        self.slice_frames += 1;
+                        if queue.is_empty() {
+                            self.state = SessionState::RespWaitDeltaChunk {
+                                agreed_depth,
+                                agreed_max_chunk,
+                                expected_seq: 1,
+                            };
+                        } else {
+                            self.state = SessionState::RespSendingSlices {
+                                agreed_depth,
+                                agreed_max_chunk,
+                                root_hash: my_root,
+                                next_delta_seq: 1,
+                                queue,
+                            };
+                        }
+                        return Ok(Some(SyncFrame::DigestSlice {
+                            target: T::WIRE_TAG,
+                            depth: agreed_depth,
+                            root_hash: my_root,
+                            more_batches: first.more_batches,
+                            more_parts: first.more_parts,
+                            part: first.part,
+                            buckets: first.buckets,
+                            digest_bytes: first.digest_bytes,
+                        }));
                     }
                     if next_level == agreed_depth {
                         self.state = SessionState::RespWaitRequestSlice {
@@ -2452,11 +2907,7 @@ where
                             last_sent: sent_pos,
                         };
                     }
-                    Ok(Some(SyncFrame::Probe {
-                        target: T::WIRE_TAG,
-                        level: next_level,
-                        entries: next_entries,
-                    }))
+                    Ok(Some(probe_frame))
                 }
             }
             SessionState::RespWaitRequestSlice {
@@ -2529,7 +2980,10 @@ where
                 let SyncFrame::PullSlice { next_part, .. } = incoming else {
                     return Err(SyncError::ProtocolViolation);
                 };
-                let max_slice_frames = derive_max_slice_frames(*agreed_max_chunk);
+                let max_chunks =
+                    derive_max_delta_chunks(MAX_WIRE_BYTES.saturating_mul(4), *agreed_max_chunk);
+                let max_slice_frames =
+                    derive_max_slice_frames(*agreed_max_chunk).saturating_add(max_chunks);
                 if self.slice_frames >= max_slice_frames {
                     return Err(SyncError::ChunkLimitExceeded);
                 }
@@ -2674,17 +3128,19 @@ where
 }
 
 /// Runs a complete wire-serialized unidirectional sync bringing `receiver` to
-/// `receiver ⊔ sender`.
-pub fn sync_unidirectional<T: SyncableCrdt>(
+/// `receiver ⊔ sender` using distinct initiator (`sender_cfg`) and responder
+/// (`receiver_cfg`) configurations.
+pub fn sync_unidirectional_with_configs<T: SyncableCrdt>(
     sender: &T,
     receiver: &mut T,
-    cfg: &SyncConfig,
+    sender_cfg: &SyncConfig,
+    receiver_cfg: &SyncConfig,
 ) -> Result<SyncStats, SyncError>
 where
     T::Digest: WireEncode + WireDecode,
 {
-    let mut init = SyncSession::<T>::new_initiator(*cfg)?;
-    let mut resp = SyncSession::<T>::new_responder(*cfg)?;
+    let mut init = SyncSession::<T>::new_initiator(*sender_cfg)?;
+    let mut resp = SyncSession::<T>::new_responder(*receiver_cfg)?;
     let mut stats = SyncStats::default();
 
     let mut cur_frame = init.start(sender)?;
@@ -2719,6 +3175,35 @@ where
     Ok(stats)
 }
 
+/// Runs a complete wire-serialized unidirectional sync bringing `receiver` to
+/// `receiver ⊔ sender`.
+pub fn sync_unidirectional<T: SyncableCrdt>(
+    sender: &T,
+    receiver: &mut T,
+    cfg: &SyncConfig,
+) -> Result<SyncStats, SyncError>
+where
+    T::Digest: WireEncode + WireDecode,
+{
+    sync_unidirectional_with_configs(sender, receiver, cfg, cfg)
+}
+
+/// Runs two consecutive unidirectional sync sessions (`a -> b`, then `b -> a`)
+/// using distinct per-peer configurations so both replicas converge to `a ⊔ b`.
+pub fn sync_bidirectional_with_configs<T: SyncableCrdt>(
+    a: &mut T,
+    b: &mut T,
+    cfg_a: &SyncConfig,
+    cfg_b: &SyncConfig,
+) -> Result<(SyncStats, SyncStats), SyncError>
+where
+    T::Digest: WireEncode + WireDecode,
+{
+    let s1 = sync_unidirectional_with_configs(a, b, cfg_a, cfg_b)?;
+    let s2 = sync_unidirectional_with_configs(b, a, cfg_b, cfg_a)?;
+    Ok((s1, s2))
+}
+
 /// Runs two consecutive unidirectional sync sessions (`a -> b`, then `b -> a`)
 /// so both replicas converge to `a ⊔ b`.
 pub fn sync_bidirectional<T: SyncableCrdt>(
@@ -2729,7 +3214,5 @@ pub fn sync_bidirectional<T: SyncableCrdt>(
 where
     T::Digest: WireEncode + WireDecode,
 {
-    let s1 = sync_unidirectional(a, b, cfg)?;
-    let s2 = sync_unidirectional(b, a, cfg)?;
-    Ok((s1, s2))
+    sync_bidirectional_with_configs(a, b, cfg, cfg)
 }

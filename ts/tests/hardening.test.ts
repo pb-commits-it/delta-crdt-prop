@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
@@ -8,6 +9,8 @@ import {
   DeltaCrdtError,
   DeltaCrdtInstanceDeadError,
   DeltaCrdtRuntime,
+  DeltaLogPartialReplayError,
+  MAX_DELTALOG_RECORD_BYTES,
   MAX_DOC_PATH_BYTES,
   MAX_DOC_SET_ELEM_BYTES,
   MAX_DOC_VALUE_BYTES,
@@ -1016,5 +1019,393 @@ test("capabilities query stays exempt from heap-budget limits on a saturated run
     assert.equal(rt.capabilities.storage, true);
   } finally {
     f.free();
+  }
+});
+
+function buildExactAwOrSetDelta(rt: DeltaCrdtRuntime, targetBytes: number): Uint8Array {
+  const s = rt.createAwOrSet();
+  try {
+    // Two large elements exceed MAX_LOCAL_INPUT_BYTES individually if combined, so split evenly.
+    const half = Math.floor((targetBytes - 80) / 2);
+    s.insert(1n, "a".repeat(half));
+    s.insert(2n, "b".repeat(half));
+    const baseLen = s.encode().byteLength;
+    const rem = targetBytes - baseLen;
+    assert.ok(rem >= 10, `unexpected baseLen=${baseLen} for target=${targetBytes}`);
+    // Adding a single short element from replica 3 adds predictable bytes; refine with exact padding.
+    const probe = rt.createAwOrSet();
+    probe.applyDelta(s.encode());
+    probe.insert(3n, "c");
+    const overhead = probe.encode().byteLength - baseLen - 1;
+    probe.free();
+    let padLen = rem - overhead;
+    // Account for ULEB128 length varint growth when padLen >= 128.
+    s.insert(3n, "c".repeat(padLen));
+    let enc = s.encode();
+    if (enc.byteLength !== targetBytes) {
+      const diff = targetBytes - enc.byteLength;
+      const s2 = rt.createAwOrSet();
+      try {
+        s2.insert(1n, "a".repeat(half));
+        s2.insert(2n, "b".repeat(half));
+        s2.insert(3n, "c".repeat(padLen + diff));
+        enc = s2.encode();
+      } finally {
+        s2.free();
+      }
+    }
+    assert.equal(enc.byteLength, targetBytes);
+    return enc;
+  } finally {
+    s.free();
+  }
+}
+
+function buildManualDeltaLogFrame(
+  payloadTag: number,
+  prevHash: Uint8Array,
+  seq: bigint,
+  deltaBytes: Uint8Array,
+): { frame: Uint8Array; chainHash: Uint8Array } {
+  const seqBuf = Buffer.alloc(8);
+  seqBuf.writeBigUInt64LE(seq, 0);
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32LE(deltaBytes.byteLength, 0);
+
+  const hdrCheck = createHash("sha256")
+    .update(Buffer.from("DCRD-LOG-V1-HDR", "ascii"))
+    .update(Buffer.from([0xd1, payloadTag]))
+    .update(prevHash)
+    .update(seqBuf)
+    .update(lenBuf)
+    .digest()
+    .subarray(0, 8);
+
+  const chainHash = new Uint8Array(
+    createHash("sha256")
+      .update(Buffer.from("DCRD-LOG-V1-REC", "ascii"))
+      .update(prevHash)
+      .update(seqBuf)
+      .update(Buffer.from([payloadTag]))
+      .update(lenBuf)
+      .update(deltaBytes)
+      .digest(),
+  );
+
+  const frame = new Uint8Array(21 + deltaBytes.byteLength + 32);
+  frame[0] = 0xd1;
+  frame.set(seqBuf, 1);
+  frame.set(lenBuf, 9);
+  frame.set(hdrCheck, 13);
+  frame.set(deltaBytes, 21);
+  frame.set(chainHash, 21 + deltaBytes.byteLength);
+  return { frame, chainHash };
+}
+
+test("replayDeltaLog verifies expectedHead and expectedBase before joining forged records", async () => {
+  const rt = await loadFullRuntime();
+  const honestSrc = rt.createAwOrSet();
+  const attackerSrc = rt.createAwOrSet();
+  const victim = rt.createAwOrSet();
+  try {
+    // Establish honest anchor + snapshot base.
+    const honestApp = rt.createDeltaLogAppender(
+      WireTag.AwOrSet,
+      7n,
+      new Uint8Array(32).fill(0x42),
+    );
+    honestApp.append(honestSrc.insert(1n, "honest-item"));
+    const honestHead = honestApp.head;
+    victim.insert(1n, "honest-item");
+
+    // 1. Small valid forged log replayed in tolerant mode with honest expectedHead.
+    const smallForged = rt.createDeltaLogAppender(WireTag.AwOrSet, 0n);
+    smallForged.append(attackerSrc.insert(9n, "forged-small"));
+    assert.throws(
+      () =>
+        victim.replayDeltaLog(smallForged.toBytes(), {
+          tolerant: true,
+          expectedHead: honestHead,
+        }),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.WireDecode,
+    );
+    assert.deepEqual(victim.elements(), ["honest-item"]);
+
+    // 2. Large (> 1 MiB) valid forged log with honest anchor hash appended at EOF
+    //    to defeat naive trailing-32-byte checks, tested in both strict & tolerant modes.
+    const bigForged = rt.createDeltaLogAppender(WireTag.AwOrSet, 0n);
+    for (let i = 0; i < 3; i++) {
+      bigForged.append(
+        attackerSrc.insert(10n + BigInt(i), `evil-${i}-` + "x".repeat(400 * 1024)),
+      );
+    }
+    const rawBig = bigForged.toBytes();
+    assert.ok(rawBig.byteLength > 1_200_000);
+    // Append honestHead.chainHash as trailing 32 bytes (corrupt tail) AND test raw chain-valid >1 MiB.
+    const tricked = new Uint8Array(rawBig.byteLength + 32);
+    tricked.set(rawBig, 0);
+    tricked.set(honestHead.chainHash, rawBig.byteLength);
+
+    for (const payload of [rawBig, tricked]) {
+      for (const tolerant of [false, true]) {
+        assert.throws(
+          () =>
+            victim.replayDeltaLog(payload, {
+              tolerant,
+              expectedHead: honestHead,
+            }),
+          (err: unknown) =>
+            err instanceof DeltaCrdtError && err.code === WasmErrorCode.WireDecode,
+        );
+        assert.deepEqual(victim.elements(), ["honest-item"]);
+      }
+    }
+
+    // 3. expectedBase mismatch rejects before joining any record.
+    const dstBase = rt.createAwOrSet();
+    try {
+      assert.throws(
+        () =>
+          dstBase.replayDeltaLog(honestApp.toBytes(), {
+            expectedBase: { epoch: 8n, digest: new Uint8Array(32).fill(0x42) },
+            expectedHead: honestHead,
+          }),
+        (err: unknown) =>
+          err instanceof DeltaCrdtError && err.code === WasmErrorCode.WireDecode,
+      );
+      assert.equal(dstBase.len(), 0);
+
+      assert.throws(
+        () =>
+          dstBase.replayDeltaLog(honestApp.toBytes(), {
+            expectedBase: { epoch: 7n, digest: new Uint8Array(32).fill(0x43) },
+            expectedHead: honestHead,
+          }),
+        (err: unknown) =>
+          err instanceof DeltaCrdtError && err.code === WasmErrorCode.WireDecode,
+      );
+      assert.equal(dstBase.len(), 0);
+
+      // Matching expectedBase + expectedHead succeeds cleanly.
+      const okRep = dstBase.replayDeltaLog(honestApp.toBytes(), {
+        expectedBase: { epoch: 7n, digest: new Uint8Array(32).fill(0x42) },
+        expectedHead: honestHead,
+      });
+      assert.equal(okRep.appliedRecords, 1);
+      assert.deepEqual(dstBase.elements(), ["honest-item"]);
+    } finally {
+      dstBase.free();
+    }
+  } finally {
+    honestSrc.free();
+    attackerSrc.free();
+    victim.free();
+  }
+});
+
+test("DeltaLogAppender cap parity, exact 1,048,491 B roundtrip, and fail-closed oversized frame rejection", async () => {
+  assert.equal(MAX_DELTALOG_RECORD_BYTES, 1_048_491);
+  const buildRt = await loadFullRuntime();
+  const maxDelta = buildExactAwOrSetDelta(buildRt, MAX_DELTALOG_RECORD_BYTES);
+  const overDelta = buildExactAwOrSetDelta(buildRt, MAX_DELTALOG_RECORD_BYTES + 1);
+  const smallSrc = buildRt.createAwOrSet();
+  const smallDelta = smallSrc.insert(4n, "committed-after-max");
+  smallSrc.free();
+
+  // 1. Appender rejects MAX_DELTALOG_RECORD_BYTES + 1 with ResourceLimit.
+  const app = buildRt.createDeltaLogAppender(WireTag.AwOrSet, 0n);
+  assert.throws(
+    () => app.append(overDelta),
+    (err: unknown) =>
+      err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+  );
+  assert.equal(app.head.seq, 0n);
+
+  // 2. Exact MAX_DELTALOG_RECORD_BYTES + second record roundtrips cleanly in strict & tolerant modes.
+  app.append(maxDelta);
+  app.append(smallDelta);
+  const logBytes = app.toBytes();
+  assert.ok(logBytes.byteLength > MAX_INPUT_BYTES);
+
+  for (const tolerant of [false, true]) {
+    const freshRt = await loadFullRuntime();
+    const dst = freshRt.createAwOrSet();
+    try {
+      const rep = dst.replayDeltaLog(logBytes, {
+        tolerant,
+        expectedHead: app.head,
+      });
+      assert.equal(rep.appliedRecords, 2);
+      assert.equal(rep.discardedTailBytes, 0);
+      assert.equal(dst.len(), 4);
+      assert.equal(dst.contains("committed-after-max"), true);
+    } finally {
+      dst.free();
+    }
+  }
+
+  // 3. Intact oversized frame (1,048,500 B) followed by a second valid frame
+  //    MUST fail closed with ResourceLimit even in tolerant mode — NEVER silently discarded as torn!
+  const synthApp = buildRt.createDeltaLogAppender(WireTag.AwOrSet, 0n);
+  const header = synthApp.headerBytes;
+  const h0 = synthApp.head.chainHash;
+  const oversizedDelta = buildExactAwOrSetDelta(buildRt, 1_048_500);
+  const f1 = buildManualDeltaLogFrame(WireTag.AwOrSet, h0, 1n, oversizedDelta);
+  const f2 = buildManualDeltaLogFrame(WireTag.AwOrSet, f1.chainHash, 2n, smallDelta);
+  const oversizedLog = new Uint8Array(
+    header.byteLength + f1.frame.byteLength + f2.frame.byteLength,
+  );
+  oversizedLog.set(header, 0);
+  oversizedLog.set(f1.frame, header.byteLength);
+  oversizedLog.set(f2.frame, header.byteLength + f1.frame.byteLength);
+
+  for (const tolerant of [false, true]) {
+    const freshRt = await loadFullRuntime();
+    const dst = freshRt.createAwOrSet();
+    try {
+      assert.throws(
+        () => dst.replayDeltaLog(oversizedLog, { tolerant }),
+        (err: unknown) =>
+          err instanceof DeltaCrdtError &&
+          err.code === WasmErrorCode.ResourceLimit,
+        `oversized intact frame must fail closed with ResourceLimit (tolerant=${tolerant})`,
+      );
+      assert.equal(dst.len(), 0);
+    } finally {
+      dst.free();
+    }
+  }
+});
+
+test("DeltaLog >= 8 MiB of 200 KiB LwwMap records replays into a fresh runtime via adaptive halving", async () => {
+  const srcRt = await loadFullRuntime();
+  const app = srcRt.createDeltaLogAppender(WireTag.LwwMap, 1n);
+  const count = 42;
+  for (let i = 0; i < count; i++) {
+    // Distinct replica per record so every key carries a distinct live dot.
+    const tmp = srcRt.createLwwMap();
+    const key = `k${String(i).padStart(2, "0")}`;
+    const val = String.fromCharCode(65 + (i % 26)).repeat(200 * 1024);
+    const delta = tmp.put(BigInt(i + 1), key, val, BigInt(i + 1));
+    tmp.free();
+    app.append(delta);
+  }
+  const bigLog = app.toBytes();
+  assert.ok(
+    bigLog.byteLength > 8 * 1024 * 1024,
+    `expected log > 8 MiB, got ${bigLog.byteLength} B`,
+  );
+
+  const dstRt = await loadFullRuntime();
+  const dst = dstRt.createLwwMap();
+  try {
+    const rep = dst.replayDeltaLog(bigLog, { expectedHead: app.head });
+    assert.equal(rep.appliedRecords, count);
+    assert.equal(rep.discardedTailBytes, 0);
+    assert.equal(rep.head.seq, BigInt(count));
+    assert.deepEqual(rep.head.chainHash, app.head.chainHash);
+    assert.equal(dst.len(), count);
+    assert.equal(dst.get("k00")?.length, 200 * 1024);
+    assert.equal(dst.get("k41")?.length, 200 * 1024);
+  } finally {
+    dst.free();
+  }
+});
+
+test("DocMap WASM text join and deltaSinceBuckets reconstruct stay linear on front-sorting paths", async () => {
+  const rt = await loadFullRuntime();
+  const base = rt.createDocMap();
+  const frontDoc = rt.createDocMap();
+  const backDoc = rt.createDocMap();
+  try {
+    const n = 2_000;
+    for (let i = 0; i < n; i++) {
+      base.textInsert(1n, [`m_${String(i).padStart(4, "0")}`], 0, "m");
+      frontDoc.textInsert(2n, [`a_${String(i).padStart(4, "0")}`], 0, "a");
+      backDoc.textInsert(3n, [`z_${String(i).padStart(4, "0")}`], 0, "z");
+    }
+    const frontDelta = frontDoc.encode();
+    const backDelta = backDoc.encode();
+
+    const t0 = performance.now();
+    timed("WASM DocMap join 2k front-sorting texts into 2k", () => {
+      base.applyDelta(frontDelta);
+    });
+    const tFront = performance.now() - t0;
+    assert.equal(base.len(), 2 * n);
+    assert.equal(base.textString(["a_0000"]), "a");
+    assert.equal(base.textString(["m_1999"]), "m");
+
+    const base2 = rt.createDocMap();
+    for (let i = 0; i < n; i++) {
+      base2.textInsert(1n, [`m_${String(i).padStart(4, "0")}`], 0, "m");
+    }
+    const t1 = performance.now();
+    timed("WASM DocMap join 2k back-sorting texts into 2k", () => {
+      base2.applyDelta(backDelta);
+    });
+    const tBack = performance.now() - t1;
+    assert.equal(base2.len(), 2 * n);
+    assert.ok(
+      tFront < 1_000 && tBack < 1_000,
+      `front=${tFront.toFixed(1)}ms back=${tBack.toFixed(1)}ms`,
+    );
+
+    // Exercise WASM reconstruct_peer_digest via deltaSinceBuckets with front-sorting peer slice.
+    const frontSlice = frontDoc.digestBuckets(4, [0, 1, 2, 3, 4, 5, 6, 7]);
+    timed("WASM DocMap deltaSinceBuckets reconstruct with front-sorting slice", () => {
+      const chunk = base2.deltaSinceBuckets(4, [0, 1, 2, 3, 4, 5, 6, 7], frontSlice, 64 * 1024);
+      assert.ok(chunk.delta.byteLength > 0);
+    });
+    base2.free();
+  } finally {
+    base.free();
+    frontDoc.free();
+    backDoc.free();
+  }
+});
+
+test("DeltaLogPartialReplayError exposes exact reached head when single-frame apply exhausts heap", async () => {
+  const srcRt = await loadFullRuntime();
+  const app = srcRt.createDeltaLogAppender(WireTag.LwwMap, 0n);
+  // Build 45 x 400 KiB distinct-replica records (~18 MiB live state) so single-frame
+  // apply eventually exhausts the 64 MiB WASM heap budget after partial progress.
+  const total = 45;
+  for (let i = 0; i < total; i++) {
+    const tmp = srcRt.createLwwMap();
+    const d = tmp.put(
+      BigInt(i + 1),
+      `big_${String(i).padStart(2, "0")}`,
+      "Q".repeat(400 * 1024),
+      BigInt(i + 1),
+    );
+    tmp.free();
+    app.append(d);
+  }
+  const hugeLog = app.toBytes();
+
+  const dstRt = await loadFullRuntime();
+  const dst = dstRt.createLwwMap();
+  try {
+    let caught: unknown = null;
+    try {
+      dst.replayDeltaLog(hugeLog, { expectedHead: app.head });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(
+      caught instanceof DeltaLogPartialReplayError,
+      `expected DeltaLogPartialReplayError, got ${String(caught)}`,
+    );
+    assert.ok(caught instanceof DeltaCrdtError);
+    assert.equal(caught.code, WasmErrorCode.ResourceLimit);
+    assert.ok(caught.appliedRecords > 0 && caught.appliedRecords < total);
+    assert.equal(caught.head.seq, BigInt(caught.appliedRecords));
+    assert.equal(caught.head.chainHash.byteLength, 32);
+    assert.equal(dst.len(), caught.appliedRecords);
+    assert.equal(dstRt.isDead, false);
+  } finally {
+    dst.free();
   }
 });

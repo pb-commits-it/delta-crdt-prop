@@ -141,6 +141,18 @@ export const DELTA_LOG_FRAME_HEADER_LEN = 21;
 /** Fixed byte length of a DeltaLog frame trailing SHA-256 chain hash. */
 export const DELTA_LOG_FRAME_TRAILER_LEN = 32;
 
+/**
+ * Largest delta payload (1,048,491 B) accepted by `DeltaLogAppender.append`
+ * and WASM `DeltaLog` replay, guaranteeing every appended frame fits inside a
+ * single 1 MiB replay segment (`32 B prev_hash + 21 B frame header + delta +
+ * 32 B chain hash <= 1 MiB`).
+ */
+export const MAX_DELTALOG_RECORD_BYTES =
+  MAX_INPUT_BYTES -
+  32 -
+  DELTA_LOG_FRAME_HEADER_LEN -
+  DELTA_LOG_FRAME_TRAILER_LEN;
+
 /** Minimum allowed `SyncFrame.Hello.maxChunkBytes`. */
 export const MIN_SYNC_CHUNK_BYTES = 1024;
 
@@ -199,11 +211,18 @@ export interface DeltaLogHead {
   readonly chainHash: Uint8Array;
 }
 
+export interface DeltaLogBase {
+  readonly epoch: bigint;
+  readonly digest: Uint8Array;
+}
+
 export interface DeltaLogReplayOptions {
   /** When `true`, recover a verified prefix before a torn tail frame. */
   readonly tolerant?: boolean;
-  /** Out-of-band external head anchor to verify against the replayed log. */
+  /** Out-of-band external head anchor verified before any record is joined. */
   readonly expectedHead?: DeltaLogHead;
+  /** Expected base snapshot `(epoch, digest)` verified before any record is joined. */
+  readonly expectedBase?: DeltaLogBase;
 }
 
 export interface DeltaLogSegmentResult {
@@ -243,6 +262,7 @@ export type SyncFrame =
       readonly target: CrdtWireTag;
       readonly level: number;
       readonly entries: ReadonlyArray<readonly [number, Uint8Array]>;
+      readonly maxChunkBytes?: number;
     }
   | {
       readonly kind: "requestSlice";
@@ -285,6 +305,8 @@ export type SyncFrame =
 export interface SyncOptions {
   readonly depth?: number;
   readonly maxChunkBytes?: number;
+  /** Optional responder frame cap; session negotiates `min(maxChunkBytes, targetMaxChunkBytes)`. */
+  readonly targetMaxChunkBytes?: number;
   readonly onFrame?: (
     direction: "source->target" | "target->source",
     frameBytes: Uint8Array,
@@ -294,6 +316,7 @@ export interface SyncOptions {
 export interface SyncResult {
   readonly inSync: boolean;
   readonly usedBucketSlices: boolean;
+  readonly agreedMaxChunkBytes: number;
   readonly frames: number;
   readonly wireBytes: number;
   readonly negotiationRounds: number;
@@ -309,6 +332,33 @@ export class DeltaCrdtError extends Error {
     super(`delta-crdt WASM error (${code}) during ${operation}`);
     this.name = "DeltaCrdtError";
     this.code = code;
+  }
+}
+
+/**
+ * Thrown when `replayDeltaLog` exhausts WASM heap headroom on a single-frame
+ * apply after one or more verified prefix records have already been joined.
+ * Carries the exact `(appliedRecords, head)` applied so callers can resume or
+ * compact without guessing state.
+ */
+export class DeltaLogPartialReplayError extends DeltaCrdtError {
+  readonly appliedRecords: number;
+  readonly head: DeltaLogHead;
+  readonly discardedTailBytes: number;
+  readonly baseEpoch: bigint;
+  readonly baseDigest: Uint8Array;
+
+  constructor(
+    operation: string,
+    progress: DeltaLogReplayResult,
+  ) {
+    super(WasmErrorCode.ResourceLimit, operation);
+    this.name = "DeltaLogPartialReplayError";
+    this.appliedRecords = progress.appliedRecords;
+    this.head = progress.head;
+    this.discardedTailBytes = progress.discardedTailBytes;
+    this.baseEpoch = progress.baseEpoch;
+    this.baseDigest = progress.baseDigest;
   }
 }
 
@@ -888,6 +938,18 @@ export const SyncFrameCodec = {
         if (frame.entries.length === 0 || frame.entries.length > maxPos) {
           throw new RangeError(`probe entries must contain 1..=${maxPos} items`);
         }
+        let encodedChunk: number | undefined;
+        if (frame.maxChunkBytes !== undefined) {
+          encodedChunk = assertU32(frame.maxChunkBytes, "maxChunkBytes");
+          if (
+            encodedChunk < MIN_SYNC_CHUNK_BYTES ||
+            encodedChunk > MAX_SYNC_CHUNK_BYTES
+          ) {
+            throw new RangeError(
+              `maxChunkBytes must be in [${MIN_SYNC_CHUNK_BYTES}, ${MAX_SYNC_CHUNK_BYTES}]`,
+            );
+          }
+        }
         out.push(SYNC_VARIANT.Probe, frame.target, frame.level);
         encodeUleb(out, BigInt(frame.entries.length));
         let prev = -1;
@@ -901,6 +963,12 @@ export const SyncFrameCodec = {
           prev = pos;
           encodeUleb(out, BigInt(pos));
           for (const b of hash) out.push(b);
+        }
+        if (encodedChunk === undefined) {
+          out.push(0);
+        } else {
+          out.push(1);
+          encodeUleb(out, BigInt(encodedChunk));
         }
         break;
       }
@@ -1075,7 +1143,28 @@ export const SyncFrameCodec = {
           prev = pos;
           entries.push([pos, readHash()]);
         }
-        return finish({ kind: "probe", target, level, entries });
+        const hasChunk = readByte();
+        if (hasChunk === 0) {
+          return finish({ kind: "probe", target, level, entries });
+        }
+        if (hasChunk === 1) {
+          const chunkDec = decodeUleb(bytes, offset, op);
+          offset = chunkDec.offset;
+          if (
+            chunkDec.value < BigInt(MIN_SYNC_CHUNK_BYTES) ||
+            chunkDec.value > BigInt(MAX_SYNC_CHUNK_BYTES)
+          ) {
+            throw new DeltaCrdtError(WasmErrorCode.WireDecode, op);
+          }
+          return finish({
+            kind: "probe",
+            target,
+            level,
+            entries,
+            maxChunkBytes: Number(chunkDec.value),
+          });
+        }
+        throw new DeltaCrdtError(WasmErrorCode.WireDecode, op);
       }
       case SYNC_VARIANT.RequestSlice: {
         const depth = readByte();
@@ -1586,17 +1675,11 @@ export abstract class BaseCrdtHandle {
     return info;
   }
 
-  /**
-   * Verifies and replays one contiguous segment of raw `DeltaLog` frames
-   * starting from an already-verified head `(prevSeq, prevHash)`. Use this to
-   * stream arbitrarily large logs in `<= 1 MiB` pieces without loading the
-   * entire log into memory.
-   */
-  replayDeltaLogSegment(
+  private replayDeltaLogSegmentFlags(
     prevSeq: bigint,
     prevHash: Uint8Array,
     segmentBytes: Uint8Array,
-    tolerant: boolean = false,
+    flags: number,
   ): DeltaLogSegmentResult {
     const seq = assertU64(prevSeq, "prevSeq");
     assertHash32(prevHash, "prevHash");
@@ -1608,7 +1691,7 @@ export abstract class BaseCrdtHandle {
       OP.DeltaLogReplaySegment,
       this.handle,
       len,
-      tolerant ? 1 : 0,
+      flags,
       seq,
       0n,
       "replayDeltaLogSegment",
@@ -1622,12 +1705,37 @@ export abstract class BaseCrdtHandle {
   }
 
   /**
+   * Verifies and replays one contiguous segment of raw `DeltaLog` frames
+   * starting from an already-verified head `(prevSeq, prevHash)`. Use this to
+   * stream arbitrarily large logs in `<= 1 MiB` pieces without loading the
+   * entire log into memory.
+   */
+  replayDeltaLogSegment(
+    prevSeq: bigint,
+    prevHash: Uint8Array,
+    segmentBytes: Uint8Array,
+    tolerant: boolean = false,
+  ): DeltaLogSegmentResult {
+    return this.replayDeltaLogSegmentFlags(
+      prevSeq,
+      prevHash,
+      segmentBytes,
+      tolerant ? 1 : 0,
+    );
+  }
+
+  /**
    * Verifies and replays a `DeltaLog` (`0x0E`) into this handle.
    *
-   * Logs `<= 1 MiB` replay atomically in a single WASM call. Logs exceeding
-   * `1 MiB` verify the 55-byte header first and stream frame-aligned segments
-   * `<= 1 MiB` through `OP_DELTALOG_REPLAY_SEGMENT`, preserving header-check,
-   * chain-hash, and torn-tail semantics across logs of any size.
+   * Always performs a complete verify-only pass across the entire log (checking
+   * header integrity, `expectedBase`, every frame's chain hash and inner CRDT
+   * encoding, torn-tail rules, and `expectedHead`) BEFORE joining any record
+   * into live state. Complete frames exceeding `MAX_DELTALOG_RECORD_BYTES`
+   * always fail closed with `WasmErrorCode.ResourceLimit` (never misclassified
+   * as torn tails). During apply, `ResourceLimit` automatically retries with
+   * smaller frame-aligned segments down to one frame per call, throwing
+   * `DeltaLogPartialReplayError` with the exact reached head if a single frame
+   * still exhausts WASM heap after partial progress.
    */
   replayDeltaLog(
     logBytes: Uint8Array,
@@ -1635,9 +1743,14 @@ export abstract class BaseCrdtHandle {
   ): DeltaLogReplayResult {
     const tolerant = options?.tolerant === true;
     const expectedHead = options?.expectedHead;
+    const expectedBase = options?.expectedBase;
     if (expectedHead !== undefined) {
       assertU64(expectedHead.seq, "expectedHead.seq");
       assertHash32(expectedHead.chainHash, "expectedHead.chainHash");
+    }
+    if (expectedBase !== undefined) {
+      assertU64(expectedBase.epoch, "expectedBase.epoch");
+      assertHash32(expectedBase.digest, "expectedBase.digest");
     }
 
     if (!this.rt.capabilities.storage) {
@@ -1645,83 +1758,52 @@ export abstract class BaseCrdtHandle {
         OP.DeltaLogReplay,
         this.handle,
         0,
-        tolerant ? 1 : 0,
+        (tolerant ? 1 : 0) | 2,
         0n,
         0n,
         "replayDeltaLog",
       );
     }
 
-    // Fail-closed pre-mutation anchor check in strict mode when full frames exist.
-    if (expectedHead !== undefined && !tolerant) {
-      if (logBytes.byteLength === DELTA_LOG_HEADER_LEN && expectedHead.seq !== 0n) {
-        throw new DeltaCrdtError(
-          WasmErrorCode.WireDecode,
-          "replayDeltaLog: head anchor mismatch",
-        );
-      }
-      if (
-        logBytes.byteLength >=
-        DELTA_LOG_HEADER_LEN +
-          DELTA_LOG_FRAME_HEADER_LEN +
-          DELTA_LOG_FRAME_TRAILER_LEN
-      ) {
-        const trailingHash = logBytes.subarray(logBytes.byteLength - 32);
-        if (!bytesEqual(trailingHash, expectedHead.chainHash)) {
-          throw new DeltaCrdtError(
-            WasmErrorCode.WireDecode,
-            "replayDeltaLog: head anchor mismatch",
-          );
-        }
-      }
-    }
-
-    if (logBytes.byteLength <= MAX_INPUT_BYTES) {
+    if (logBytes.byteLength < DELTA_LOG_HEADER_LEN) {
       const len = this.rt.stageInput(logBytes);
-      const appliedRecords = this.rt.call(
+      this.rt.call(
         OP.DeltaLogReplay,
         this.handle,
         len,
-        tolerant ? 1 : 0,
+        (tolerant ? 1 : 0) | 2,
         0n,
         0n,
         "replayDeltaLog",
       );
-      const decoded = decodeReplayHeadResult(this.rt.copyResult());
-      const meta = parseDeltaLogHeaderMeta(logBytes);
-      if (
-        expectedHead !== undefined &&
-        (decoded.head.seq !== expectedHead.seq ||
-          !bytesEqual(decoded.head.chainHash, expectedHead.chainHash))
-      ) {
-        throw new DeltaCrdtError(
-          WasmErrorCode.WireDecode,
-          "replayDeltaLog: head anchor mismatch",
-        );
-      }
-      return {
-        appliedRecords,
-        head: decoded.head,
-        discardedTailBytes: decoded.discardedTailBytes,
-        baseEpoch: meta.baseEpoch,
-        baseDigest: meta.baseDigest,
-      };
+      throw new DeltaCrdtError(WasmErrorCode.WireDecode, "replayDeltaLog");
     }
 
-    // Multi-segment replay for logs exceeding 1 MiB.
+    // 1. Verify the 55-byte DeltaLog header without mutating live state.
     const headerSlice = logBytes.subarray(0, DELTA_LOG_HEADER_LEN);
     const hdrLen = this.rt.stageInput(headerSlice);
     this.rt.call(
       OP.DeltaLogReplay,
       this.handle,
       hdrLen,
-      0,
+      2,
       0n,
       0n,
       "replayDeltaLog(header)",
     );
-    let head = decodeReplayHeadResult(this.rt.copyResult()).head;
+    const genesisHead = decodeReplayHeadResult(this.rt.copyResult()).head;
     const meta = parseDeltaLogHeaderMeta(headerSlice);
+
+    if (
+      expectedBase !== undefined &&
+      (meta.baseEpoch !== expectedBase.epoch ||
+        !bytesEqual(meta.baseDigest, expectedBase.digest))
+    ) {
+      throw new DeltaCrdtError(
+        WasmErrorCode.WireDecode,
+        "replayDeltaLog: base snapshot anchor mismatch",
+      );
+    }
 
     const maxSegPayload = MAX_INPUT_BYTES - 32;
     const view = new DataView(
@@ -1729,14 +1811,59 @@ export abstract class BaseCrdtHandle {
       logBytes.byteOffset,
       logBytes.byteLength,
     );
-    let pos = DELTA_LOG_HEADER_LEN;
-    let totalApplied = 0;
+
+    const runFramesAdaptive = (
+      startHead: DeltaLogHead,
+      frames: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+      verifyOnly: boolean,
+      onProgress?: (res: DeltaLogSegmentResult) => void,
+    ): DeltaLogHead => {
+      const flags = verifyOnly ? 2 : 0;
+      const exec = (
+        curHead: DeltaLogHead,
+        lo: number,
+        hi: number,
+      ): DeltaLogHead => {
+        const segBytes = logBytes.subarray(
+          frames[lo]!.start,
+          frames[hi - 1]!.end,
+        );
+        try {
+          const res = this.replayDeltaLogSegmentFlags(
+            curHead.seq,
+            curHead.chainHash,
+            segBytes,
+            flags,
+          );
+          onProgress?.(res);
+          return res.head;
+        } catch (err) {
+          if (
+            err instanceof DeltaCrdtError &&
+            err.code === WasmErrorCode.ResourceLimit &&
+            hi - lo > 1
+          ) {
+            const mid = lo + Math.floor((hi - lo) / 2);
+            const leftHead = exec(curHead, lo, mid);
+            return exec(leftHead, mid, hi);
+          }
+          throw err;
+        }
+      };
+      return exec(startHead, 0, frames.length);
+    };
+
+    // 2. Pass 1: Verify the complete log before joining any record.
+    let verifyHead = genesisHead;
+    const verifiedFrames: Array<{ readonly start: number; readonly end: number }> = [];
     let discardedTailBytes = 0;
+    let pos = DELTA_LOG_HEADER_LEN;
 
     while (pos < logBytes.byteLength) {
       const segStart = pos;
-      let segEnd = pos;
+      const batch: Array<{ readonly start: number; readonly end: number }> = [];
       let hitTail = false;
+      let hitOversized = false;
 
       while (pos < logBytes.byteLength) {
         const rem = logBytes.byteLength - pos;
@@ -1745,61 +1872,78 @@ export abstract class BaseCrdtHandle {
           break;
         }
         const magic = logBytes[pos]!;
-        const deltaLen = view.getUint32(pos + 9, true);
-        const frameLen =
-          DELTA_LOG_FRAME_HEADER_LEN + deltaLen + DELTA_LOG_FRAME_TRAILER_LEN;
-        if (
-          magic !== 0xd1 ||
-          frameLen > maxSegPayload ||
-          pos + frameLen > logBytes.byteLength
-        ) {
+        if (magic !== 0xd1) {
           hitTail = true;
           break;
         }
-        if (segEnd - segStart + frameLen > maxSegPayload) {
+        const deltaLen = view.getUint32(pos + 9, true);
+        if (deltaLen > MAX_DELTALOG_RECORD_BYTES) {
+          hitOversized = true;
           break;
         }
+        const frameLen =
+          DELTA_LOG_FRAME_HEADER_LEN + deltaLen + DELTA_LOG_FRAME_TRAILER_LEN;
+        if (pos + frameLen > logBytes.byteLength) {
+          hitTail = true;
+          break;
+        }
+        if (batch.length > 0 && pos + frameLen - segStart > maxSegPayload) {
+          break;
+        }
+        batch.push({ start: pos, end: pos + frameLen });
         pos += frameLen;
-        segEnd = pos;
       }
 
-      if (segEnd > segStart) {
-        const segRes = this.replayDeltaLogSegment(
-          head.seq,
-          head.chainHash,
-          logBytes.subarray(segStart, segEnd),
-          false,
+      if (batch.length > 0) {
+        verifyHead = runFramesAdaptive(verifyHead, batch, true);
+        for (const f of batch) {
+          verifiedFrames.push(f);
+        }
+      }
+
+      if (hitOversized) {
+        // Pass the 21-byte header so WASM validates seq + hdr_check (WireDecode
+        // on corrupt length bit) before rejecting delta_len > max_record_bytes
+        // with ResourceLimit in BOTH strict and tolerant modes.
+        const hdrOnly = logBytes.subarray(pos, pos + DELTA_LOG_FRAME_HEADER_LEN);
+        this.replayDeltaLogSegmentFlags(
+          verifyHead.seq,
+          verifyHead.chainHash,
+          hdrOnly,
+          (tolerant ? 1 : 0) | 2,
         );
-        head = segRes.head;
-        totalApplied += segRes.appliedRecords;
+        throw new DeltaCrdtError(
+          WasmErrorCode.ResourceLimit,
+          "replayDeltaLog: frame exceeds maximum WASM record size",
+        );
       }
 
       if (hitTail) {
         const tailRem = logBytes.byteLength - pos;
-        const tailSlice = logBytes.subarray(
+        const probeSlice = logBytes.subarray(
           pos,
-          pos + Math.min(tailRem, maxSegPayload),
+          pos + Math.min(tailRem, DELTA_LOG_FRAME_HEADER_LEN),
         );
-        const tailRes = this.replayDeltaLogSegment(
-          head.seq,
-          head.chainHash,
-          tailSlice,
-          tolerant,
+        const tailRes = this.replayDeltaLogSegmentFlags(
+          verifyHead.seq,
+          verifyHead.chainHash,
+          probeSlice,
+          (tolerant ? 1 : 0) | 2,
         );
-        head = tailRes.head;
-        totalApplied += tailRes.appliedRecords;
+        verifyHead = tailRes.head;
         discardedTailBytes =
-          tailRes.discardedTailBytes === tailSlice.byteLength
+          tailRes.discardedTailBytes === probeSlice.byteLength
             ? tailRem
             : tailRes.discardedTailBytes;
         break;
       }
     }
 
+    // 3. Verify external head anchor before applying any record.
     if (
       expectedHead !== undefined &&
-      (head.seq !== expectedHead.seq ||
-        !bytesEqual(head.chainHash, expectedHead.chainHash))
+      (verifyHead.seq !== expectedHead.seq ||
+        !bytesEqual(verifyHead.chainHash, expectedHead.chainHash))
     ) {
       throw new DeltaCrdtError(
         WasmErrorCode.WireDecode,
@@ -1807,9 +1951,57 @@ export abstract class BaseCrdtHandle {
       );
     }
 
+    if (verifiedFrames.length === 0) {
+      return {
+        appliedRecords: 0,
+        head: verifyHead,
+        discardedTailBytes,
+        baseEpoch: meta.baseEpoch,
+        baseDigest: meta.baseDigest,
+      };
+    }
+
+    // 4. Pass 2: Apply all verified frames in bounded segments with adaptive halving.
+    let applyHead = genesisHead;
+    let totalApplied = 0;
+    let idx = 0;
+    try {
+      while (idx < verifiedFrames.length) {
+        const segStart = verifiedFrames[idx]!.start;
+        const batch: Array<{ readonly start: number; readonly end: number }> = [];
+        while (idx < verifiedFrames.length) {
+          const f = verifiedFrames[idx]!;
+          if (batch.length > 0 && f.end - segStart > maxSegPayload) {
+            break;
+          }
+          batch.push(f);
+          idx++;
+        }
+        applyHead = runFramesAdaptive(applyHead, batch, false, (res) => {
+          applyHead = res.head;
+          totalApplied += res.appliedRecords;
+        });
+      }
+    } catch (err) {
+      if (
+        err instanceof DeltaCrdtError &&
+        err.code === WasmErrorCode.ResourceLimit &&
+        totalApplied > 0
+      ) {
+        throw new DeltaLogPartialReplayError("replayDeltaLog", {
+          appliedRecords: totalApplied,
+          head: applyHead,
+          discardedTailBytes: 0,
+          baseEpoch: meta.baseEpoch,
+          baseDigest: meta.baseDigest,
+        });
+      }
+      throw err;
+    }
+
     return {
       appliedRecords: totalApplied,
-      head,
+      head: applyHead,
       discardedTailBytes,
       baseEpoch: meta.baseEpoch,
       baseDigest: meta.baseDigest,
@@ -2429,6 +2621,12 @@ export class DeltaLogAppender {
    * the current head) and returns the encoded self-verifying frame bytes.
    */
   append(deltaBytes: Uint8Array): Uint8Array {
+    if (deltaBytes.byteLength > MAX_DELTALOG_RECORD_BYTES) {
+      throw new DeltaCrdtError(
+        WasmErrorCode.ResourceLimit,
+        `deltaLogAppend: delta (${deltaBytes.byteLength} B) exceeds maximum WASM record size (${MAX_DELTALOG_RECORD_BYTES} B)`,
+      );
+    }
     const staged = new Uint8Array(41 + deltaBytes.byteLength);
     const view = new DataView(staged.buffer);
     staged[0] = this.#payloadTag;
@@ -2586,6 +2784,26 @@ function splitSliceForWire(
  * - On compact builds (`!capabilities.syncSlice`), cleanly falls back to
  *   `digest()` + `deltaSinceChunk()` after `Hello` / `Probe`.
  */
+function expandToLeaves(
+  nodes: readonly number[],
+  level: number,
+  depth: number,
+): number[] {
+  if (level >= depth) {
+    return [...nodes];
+  }
+  const shift = depth - level;
+  const fanout = 1 << shift;
+  const out: number[] = [];
+  for (const pos of nodes) {
+    const base = pos << shift;
+    for (let c = 0; c < fanout; c++) {
+      out.push(base + c);
+    }
+  }
+  return out;
+}
+
 export function syncHandles<H extends BaseCrdtHandle>(
   source: H,
   target: H,
@@ -2595,18 +2813,31 @@ export function syncHandles<H extends BaseCrdtHandle>(
     throw new RangeError("syncHandles requires handles of the same CRDT type");
   }
   const depth = assertDepth(options?.depth ?? DEFAULT_MERKLE_DEPTH);
-  const maxChunkBytes = assertU32(
+  const sourceMaxChunkBytes = assertU32(
     options?.maxChunkBytes ?? 512 * 1024,
     "maxChunkBytes",
   );
   if (
-    maxChunkBytes < MIN_SYNC_CHUNK_BYTES ||
-    maxChunkBytes > MAX_SYNC_CHUNK_BYTES
+    sourceMaxChunkBytes < MIN_SYNC_CHUNK_BYTES ||
+    sourceMaxChunkBytes > MAX_SYNC_CHUNK_BYTES
   ) {
     throw new RangeError(
       `maxChunkBytes must be in [${MIN_SYNC_CHUNK_BYTES}, ${MAX_SYNC_CHUNK_BYTES}]`,
     );
   }
+  const targetMaxChunkBytes = assertU32(
+    options?.targetMaxChunkBytes ?? sourceMaxChunkBytes,
+    "targetMaxChunkBytes",
+  );
+  if (
+    targetMaxChunkBytes < MIN_SYNC_CHUNK_BYTES ||
+    targetMaxChunkBytes > MAX_SYNC_CHUNK_BYTES
+  ) {
+    throw new RangeError(
+      `targetMaxChunkBytes must be in [${MIN_SYNC_CHUNK_BYTES}, ${MAX_SYNC_CHUNK_BYTES}]`,
+    );
+  }
+  const agreedMaxChunkBytes = Math.min(sourceMaxChunkBytes, targetMaxChunkBytes);
 
   const wireTag = source.wireTag;
   const usedBucketSlices =
@@ -2625,6 +2856,12 @@ export function syncHandles<H extends BaseCrdtHandle>(
     frame: SyncFrame,
   ): SyncFrame => {
     const encoded = SyncFrameCodec.encode(frame);
+    if (encoded.byteLength > agreedMaxChunkBytes) {
+      throw new DeltaCrdtError(
+        WasmErrorCode.ResourceLimit,
+        `syncHandles: encoded frame (${encoded.byteLength} B) exceeds agreed maxChunkBytes (${agreedMaxChunkBytes} B)`,
+      );
+    }
     frames++;
     wireBytes += encoded.byteLength;
     options?.onFrame?.(direction, encoded);
@@ -2641,7 +2878,7 @@ export function syncHandles<H extends BaseCrdtHandle>(
     target: wireTag,
     depth,
     rootHash: sourceTree.rootHash,
-    maxChunkBytes,
+    maxChunkBytes: sourceMaxChunkBytes,
   });
 
   if (bytesEqual(sourceTree.rootHash, targetTree.rootHash)) {
@@ -2653,6 +2890,7 @@ export function syncHandles<H extends BaseCrdtHandle>(
     return {
       inSync: true,
       usedBucketSlices,
+      agreedMaxChunkBytes,
       frames,
       wireBytes,
       negotiationRounds,
@@ -2666,21 +2904,40 @@ export function syncHandles<H extends BaseCrdtHandle>(
   let level = Math.min(PROBE_STRIDE, depth);
   let candidates = Array.from({ length: 1 << level }, (_, i) => i);
   let senderIsTarget = true;
+  let firstProbe = true;
+  let needRequestSlice = false;
   let diffBuckets: number[] = [];
 
   for (;;) {
-    probeLevels.push(level);
     const senderTree = senderIsTarget ? targetTree : sourceTree;
     const receiverTree = senderIsTarget ? sourceTree : targetTree;
     const entries: Array<readonly [number, Uint8Array]> = candidates.map(
       (pos) => [pos, nodeAtLevel(senderTree, level, pos)],
     );
-    emit(senderIsTarget ? "target->source" : "source->target", {
-      kind: "probe",
-      target: wireTag,
-      level,
-      entries,
-    });
+    const probeFrame: SyncFrame = firstProbe
+      ? {
+          kind: "probe",
+          target: wireTag,
+          level,
+          entries,
+          maxChunkBytes: agreedMaxChunkBytes,
+        }
+      : {
+          kind: "probe",
+          target: wireTag,
+          level,
+          entries,
+        };
+    if (!firstProbe && SyncFrameCodec.encode(probeFrame).byteLength > agreedMaxChunkBytes) {
+      // Probe would exceed agreedMaxChunkBytes: expand current candidates to
+      // leaf buckets so every frame stays strictly within agreedMaxChunkBytes.
+      diffBuckets = expandToLeaves(candidates, level, depth);
+      needRequestSlice = !senderIsTarget;
+      break;
+    }
+    firstProbe = false;
+    probeLevels.push(level);
+    emit(senderIsTarget ? "target->source" : "source->target", probeFrame);
 
     const diffs: number[] = [];
     for (const [pos, hash] of entries) {
@@ -2691,6 +2948,7 @@ export function syncHandles<H extends BaseCrdtHandle>(
     negotiationRounds++;
     if (level === depth) {
       diffBuckets = diffs;
+      needRequestSlice = senderIsTarget;
       break;
     }
     const nextLevel = Math.min(level + PROBE_STRIDE, depth);
@@ -2717,8 +2975,9 @@ export function syncHandles<H extends BaseCrdtHandle>(
 
   // 3. Slice exchange + chunked transfer
   if (usedBucketSlices) {
-    // If Responder sent the final leaf-level Probe, Initiator sends RequestSlice.
-    if (senderIsTarget) {
+    // If Responder sent the final leaf-level Probe (or Initiator fell back
+    // from an oversized Probe), Initiator sends RequestSlice.
+    if (needRequestSlice) {
       emit("source->target", {
         kind: "requestSlice",
         target: wireTag,
@@ -2731,7 +2990,7 @@ export function syncHandles<H extends BaseCrdtHandle>(
       target,
       depth,
       diffBuckets,
-      maxChunkBytes,
+      agreedMaxChunkBytes,
       null,
     );
     for (let i = 0; i < initialQueue.length; i++) {
@@ -2766,8 +3025,8 @@ export function syncHandles<H extends BaseCrdtHandle>(
 
     let seq = 1n;
     for (;;) {
-      const overhead = deltaChunkOverhead(seq, maxChunkBytes);
-      let budget = Math.max(1, maxChunkBytes - overhead);
+      const overhead = deltaChunkOverhead(seq, agreedMaxChunkBytes);
+      let budget = Math.max(1, agreedMaxChunkBytes - overhead);
       let chunk = source.deltaSinceBuckets(
         depth,
         activeBuckets,
@@ -2777,7 +3036,7 @@ export function syncHandles<H extends BaseCrdtHandle>(
       while (
         deltaChunkOverhead(seq, chunk.delta.byteLength) +
           chunk.delta.byteLength >
-          maxChunkBytes &&
+          agreedMaxChunkBytes &&
         budget > 1
       ) {
         budget = Math.max(1, Math.floor(budget / 2));
@@ -2830,7 +3089,7 @@ export function syncHandles<H extends BaseCrdtHandle>(
         target,
         depth,
         touchedBuckets,
-        maxChunkBytes,
+        agreedMaxChunkBytes,
         seq,
       );
       const firstAck = ackQueue[0]!;
@@ -2904,13 +3163,13 @@ export function syncHandles<H extends BaseCrdtHandle>(
     let seq = 1n;
     for (;;) {
       const peerDigest = target.digest();
-      const overhead = deltaChunkOverhead(seq, maxChunkBytes);
-      let budget = Math.max(1, maxChunkBytes - overhead);
+      const overhead = deltaChunkOverhead(seq, agreedMaxChunkBytes);
+      let budget = Math.max(1, agreedMaxChunkBytes - overhead);
       let chunk = source.deltaSinceChunk(peerDigest, budget);
       while (
         deltaChunkOverhead(seq, chunk.delta.byteLength) +
           chunk.delta.byteLength >
-          maxChunkBytes &&
+          agreedMaxChunkBytes &&
         budget > 1
       ) {
         budget = Math.max(1, Math.floor(budget / 2));
@@ -2945,6 +3204,7 @@ export function syncHandles<H extends BaseCrdtHandle>(
   return {
     inSync: false,
     usedBucketSlices,
+    agreedMaxChunkBytes,
     frames,
     wireBytes,
     negotiationRounds,

@@ -111,6 +111,10 @@ pub enum DocKind {
 pub enum DocError {
     /// Supplied path had zero segments.
     EmptyPath,
+    /// Supplied pre-escaped path violated canonical escaping or termination.
+    InvalidPath,
+    /// Supplied path segment or Set element was not valid UTF-8.
+    InvalidUtf8,
     /// Supplied path exceeded [`MAX_DOC_DEPTH`] segments.
     MaxDepthExceeded,
     /// Escaped path or Set element exceeded [`MAX_DOC_PATH_BYTES`] / [`MAX_DOC_SET_ELEM_BYTES`].
@@ -139,6 +143,8 @@ impl fmt::Display for DocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyPath => f.write_str("document path must not be empty"),
+            Self::InvalidPath => f.write_str("malformed escaped document path"),
+            Self::InvalidUtf8 => f.write_str("document path or set element is not valid UTF-8"),
             Self::MaxDepthExceeded => f.write_str("document path exceeds maximum depth"),
             Self::KeyTooLarge => f.write_str("document path or set element exceeds size limit"),
             Self::ValueTooLarge => f.write_str("document LWW value exceeds size limit"),
@@ -235,8 +241,14 @@ pub fn escape_staged_path(mut raw: &[u8]) -> Result<(Vec<u8>, &[u8]), DocError> 
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn encode_field_key_raw(escaped_path: &[u8], kind: u8, elem: &[u8]) -> Result<Vec<u8>, DocError> {
-    if kind == FIELD_KIND_SET && elem.len() > MAX_DOC_SET_ELEM_BYTES {
-        return Err(DocError::KeyTooLarge);
+    validate_escaped_path(escaped_path)?;
+    if kind == FIELD_KIND_SET {
+        if elem.len() > MAX_DOC_SET_ELEM_BYTES {
+            return Err(DocError::KeyTooLarge);
+        }
+        if !is_valid_utf8(elem) {
+            return Err(DocError::InvalidUtf8);
+        }
     }
     let mut key = Vec::with_capacity(escaped_path.len() + 1 + elem.len());
     key.extend_from_slice(escaped_path);
@@ -307,32 +319,36 @@ fn decode_path_segments(escaped: &[u8]) -> Result<Vec<String>, WireError> {
     Err(WireError::InvalidData)
 }
 
-/// Validates and splits a `fields` key into `(escaped_path, kind, set_elem_bytes)`
-/// without heap allocation (`0x00` is a standalone 1-byte UTF-8 scalar, so each
-/// non-NUL run between escapes is validated directly in place).
+/// Validates a canonical escaped path prefix ending in `[0x00, 0x00]` without
+/// heap allocation (`0x00` is a standalone 1-byte UTF-8 scalar, so each non-NUL
+/// run between escapes is validated directly in place). When `exact` is `true`,
+/// trailing bytes after `[0x00, 0x00]` are rejected.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-fn decode_field_key(key: &[u8]) -> Result<(&[u8], u8, &[u8]), WireError> {
-    if key.len() < 3 || key.len() > MAX_DOC_KEY_BYTES {
-        return Err(WireError::InvalidData);
+fn parse_escaped_path(bytes: &[u8], exact: bool) -> Result<usize, u8> {
+    if bytes.len() < 2 {
+        return Err(1);
     }
     let mut idx = 0usize;
     let mut run_start = 0usize;
     let mut seg_count = 0usize;
     let term_end = loop {
-        if idx >= key.len() {
-            return Err(WireError::InvalidData);
+        if idx >= MAX_DOC_PATH_BYTES {
+            return Err(4);
         }
-        if key[idx] != 0x00 {
+        if idx >= bytes.len() {
+            return Err(1);
+        }
+        if bytes[idx] != 0x00 {
             idx += 1;
             continue;
         }
-        if !is_valid_utf8(&key[run_start..idx]) {
-            return Err(WireError::InvalidUtf8);
+        if !is_valid_utf8(&bytes[run_start..idx]) {
+            return Err(2);
         }
-        if idx + 1 >= key.len() {
-            return Err(WireError::InvalidData);
+        if idx + 1 >= bytes.len() {
+            return Err(1);
         }
-        let next = key[idx + 1];
+        let next = bytes[idx + 1];
         idx += 2;
         run_start = idx;
         match next {
@@ -340,20 +356,54 @@ fn decode_field_key(key: &[u8]) -> Result<(&[u8], u8, &[u8]), WireError> {
             0x01 => {
                 seg_count += 1;
                 if seg_count >= MAX_DOC_DEPTH {
-                    return Err(WireError::InvalidData);
+                    return Err(3);
                 }
             }
             0x00 => {
                 seg_count += 1;
                 if seg_count > MAX_DOC_DEPTH {
-                    return Err(WireError::InvalidData);
+                    return Err(3);
                 }
                 break idx;
             }
-            _ => return Err(WireError::InvalidData),
+            _ => return Err(1),
         }
     };
-    if term_end > MAX_DOC_PATH_BYTES || term_end >= key.len() {
+    if term_end > MAX_DOC_PATH_BYTES {
+        return Err(4);
+    }
+    if exact && term_end != bytes.len() {
+        return Err(1);
+    }
+    Ok(term_end)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn validate_escaped_path(escaped: &[u8]) -> Result<(), DocError> {
+    match parse_escaped_path(escaped, true) {
+        Ok(_) => Ok(()),
+        Err(2) => Err(DocError::InvalidUtf8),
+        Err(3) => Err(DocError::MaxDepthExceeded),
+        Err(4) => Err(DocError::KeyTooLarge),
+        Err(_) => Err(DocError::InvalidPath),
+    }
+}
+
+/// Validates and splits a `fields` key into `(escaped_path, kind, set_elem_bytes)`
+/// without heap allocation.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn decode_field_key(key: &[u8]) -> Result<(&[u8], u8, &[u8]), WireError> {
+    if key.len() < 3 || key.len() > MAX_DOC_KEY_BYTES {
+        return Err(WireError::InvalidData);
+    }
+    let term_end = parse_escaped_path(key, false).map_err(|code| {
+        if code == 2 {
+            WireError::InvalidUtf8
+        } else {
+            WireError::InvalidData
+        }
+    })?;
+    if term_end >= key.len() {
         return Err(WireError::InvalidData);
     }
     let escaped_path = &key[..term_end];
@@ -447,10 +497,26 @@ fn field_key_kind(key: &[u8]) -> u8 {
     key.get(p.len()).copied().unwrap_or(0)
 }
 
+fn push_uleb_usize(out: &mut Vec<u8>, mut n: usize) {
+    loop {
+        #[allow(clippy::cast_possible_truncation)]
+        let mut byte = (n & 0x7F) as u8;
+        n >>= 7;
+        if n != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if n == 0 {
+            break;
+        }
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-fn for_each_escaped_segment(
+fn write_escaped_segments(
     escaped: &[u8],
-    f: &mut dyn FnMut(&[u8]) -> Result<(), WireError>,
+    out: &mut Vec<u8>,
+    uleb: bool,
 ) -> Result<usize, WireError> {
     if escaped.len() < 2 || escaped.len() > MAX_DOC_PATH_BYTES {
         return Err(WireError::InvalidData);
@@ -472,20 +538,26 @@ fn for_each_escaped_segment(
         idx += 1;
         match next {
             0xFF => cur.push(0x00),
-            0x01 => {
-                f(&cur)?;
+            0x01 | 0x00 => {
+                if uleb {
+                    push_uleb_usize(out, cur.len());
+                } else {
+                    let slen = u32::try_from(cur.len()).map_err(|_| WireError::PayloadTooLarge)?;
+                    out.extend_from_slice(&slen.to_le_bytes());
+                }
+                out.extend_from_slice(&cur);
                 cur.clear();
                 count += 1;
-                if count >= MAX_DOC_DEPTH {
-                    return Err(WireError::InvalidData);
+                if next == 0x01 {
+                    if count >= MAX_DOC_DEPTH {
+                        return Err(WireError::InvalidData);
+                    }
+                } else {
+                    if idx != escaped.len() {
+                        return Err(WireError::InvalidData);
+                    }
+                    return Ok(count);
                 }
-            }
-            0x00 => {
-                if idx != escaped.len() {
-                    return Err(WireError::InvalidData);
-                }
-                f(&cur)?;
-                return Ok(count + 1);
             }
             _ => return Err(WireError::InvalidData),
         }
@@ -493,16 +565,12 @@ fn for_each_escaped_segment(
     Err(WireError::InvalidData)
 }
 
-fn count_escaped_segments(escaped: &[u8]) -> Result<usize, WireError> {
-    for_each_escaped_segment(escaped, &mut |_| Ok(()))
-}
-
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn encode_wire_path(w: &mut WireWriter, escaped: &[u8]) -> Result<(), WireError> {
-    let count = count_escaped_segments(escaped)?;
+    let mut seg_bytes = Vec::new();
+    let count = write_escaped_segments(escaped, &mut seg_bytes, true)?;
     w.write_usize(count)?;
-    let _ = for_each_escaped_segment(escaped, &mut |seg| w.write_bytes(seg))?;
-    Ok(())
+    w.write_raw_bytes(&seg_bytes)
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -878,10 +946,10 @@ impl DocMap {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn live_escaped_paths(&self) -> Vec<&[u8]> {
-        // Both `fields.keys()` and `texts` are already strictly sorted by escaped path.
+        // Both `fields` and `texts` are already strictly sorted by escaped path.
         let mut out: Vec<&[u8]> = Vec::new();
-        let mut f_iter = self.fields.keys();
-        let mut cur_f = f_iter.next().map(|k| field_key_path(k));
+        let mut f_iter = self.fields.raw_entries();
+        let mut cur_f = f_iter.next().map(|(k, _)| field_key_path(k));
         let mut t_idx = 0usize;
         loop {
             while t_idx < self.texts.len() && self.texts[t_idx].1.is_empty() {
@@ -889,23 +957,19 @@ impl DocMap {
             }
             let cur_t = self.texts.get(t_idx).map(|(p, _)| p.as_slice());
             let next = match (cur_f, cur_t) {
-                (Some(fp), Some(tp)) => match fp.cmp(tp) {
-                    Ordering::Less => {
-                        cur_f = f_iter.next().map(|k| field_key_path(k));
-                        fp
-                    }
-                    Ordering::Greater => {
+                (Some(fp), Some(tp)) if fp > tp => {
+                    t_idx += 1;
+                    tp
+                }
+                (Some(fp), Some(tp)) => {
+                    if fp == tp {
                         t_idx += 1;
-                        tp
                     }
-                    Ordering::Equal => {
-                        cur_f = f_iter.next().map(|k| field_key_path(k));
-                        t_idx += 1;
-                        fp
-                    }
-                },
+                    cur_f = f_iter.next().map(|(k, _)| field_key_path(k));
+                    fp
+                }
                 (Some(fp), None) => {
-                    cur_f = f_iter.next().map(|k| field_key_path(k));
+                    cur_f = f_iter.next().map(|(k, _)| field_key_path(k));
                     fp
                 }
                 (None, Some(tp)) => {
@@ -932,12 +996,7 @@ impl DocMap {
         for escaped in escaped_keys {
             let count_pos = out.len();
             out.extend_from_slice(&0u32.to_le_bytes());
-            let scount = for_each_escaped_segment(escaped, &mut |seg| {
-                let slen = u32::try_from(seg.len()).map_err(|_| WireError::PayloadTooLarge)?;
-                out.extend_from_slice(&slen.to_le_bytes());
-                out.extend_from_slice(seg);
-                Ok(())
-            })?;
+            let scount = write_escaped_segments(escaped, out, false)?;
             let scount_u32 = u32::try_from(scount).map_err(|_| WireError::InvalidData)?;
             out[count_pos..count_pos + 4].copy_from_slice(&scount_u32.to_le_bytes());
         }
@@ -952,10 +1011,13 @@ impl DocMap {
         escaped: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), WireError> {
+        if validate_escaped_path(escaped).is_err() {
+            return Err(WireError::InvalidData);
+        }
         out.clear();
         out.extend_from_slice(&0u32.to_le_bytes());
         let mut count = 0u32;
-        for key in self.fields.keys() {
+        for (key, _) in self.fields.raw_entries() {
             if key.len() > escaped.len()
                 && key.starts_with(escaped)
                 && key[escaped.len()] == FIELD_KIND_SET
@@ -1039,6 +1101,7 @@ impl DocMap {
         index: usize,
         chars: &[char],
     ) -> Result<Self, DocError> {
+        validate_escaped_path(&escaped)?;
         let text_delta = match self.find_text(&escaped) {
             Ok(idx) => {
                 if chars.is_empty() {
@@ -1067,7 +1130,9 @@ impl DocMap {
             }
         };
         let (fields_delta, mut text_deltas) = self.retire_conflicts(&escaped, Some(DocKind::Text));
-        let insert_at = text_deltas.partition_point(|(p, _)| p.as_slice() < escaped.as_slice());
+        let insert_at = text_deltas
+            .binary_search_by(|(p, _)| p.as_slice().cmp(escaped.as_slice()))
+            .unwrap_or_else(|i| i);
         text_deltas.insert(insert_at, (escaped, text_delta));
         self.state_version = self.state_version.wrapping_add(1);
         Ok(Self {
@@ -1083,6 +1148,7 @@ impl DocMap {
         escaped: Vec<u8>,
         index: usize,
     ) -> Result<Self, DocError> {
+        validate_escaped_path(&escaped)?;
         let Ok(idx) = self.find_text(&escaped) else {
             return Err(DocError::Fugue(FugueError::IndexOutOfBounds {
                 index,
@@ -1099,17 +1165,17 @@ impl DocMap {
     }
 
     /// Observed-remove deletion of a pre-escaped path and its descendants.
-    #[must_use]
-    pub fn remove_path_escaped(&mut self, escaped: &[u8]) -> Self {
+    pub fn remove_path_escaped(&mut self, escaped: &[u8]) -> Result<Self, DocError> {
+        validate_escaped_path(escaped)?;
         let (fields_delta, text_deltas) = self.retire_conflicts(escaped, None);
         if !fields_delta.is_bottom() || !text_deltas.is_empty() {
             self.state_version = self.state_version.wrapping_add(1);
         }
-        Self {
+        Ok(Self {
             fields: fields_delta,
             texts: text_deltas,
             state_version: 0,
-        }
+        })
     }
 
     /// Writes all live Set elements at `path` in binary `[count: u32_le]
@@ -1407,18 +1473,19 @@ impl DocMap {
     /// subtree under `path` in `O(n log n)` worst case.
     pub fn remove_path(&mut self, path: &[&str]) -> Result<Self, DocError> {
         let escaped = encode_path(path)?;
-        Ok(self.remove_path_escaped(&escaped))
+        self.remove_path_escaped(&escaped)
     }
 
     /// Streams a deterministic [`DocStabilityReport`] directly to wire bytes
     /// without cloning intermediate contexts.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn encode_stability_report_to_vec(&self, replica: ReplicaId) -> Result<Vec<u8>, WireError> {
-        let with_tomb = self
-            .texts
-            .iter()
-            .filter(|(_, f)| f.tombstone_count() > 0)
-            .count();
+        let mut with_tomb = 0usize;
+        for (_, f) in &self.texts {
+            if f.tombstone_count() > 0 {
+                with_tomb += 1;
+            }
+        }
         let mut tomb_quota = with_tomb.min(MAX_DOC_TEXT_FIELDS);
         let mut clean_quota = MAX_DOC_TEXT_FIELDS.saturating_sub(tomb_quota);
         let count = self.texts.len().min(MAX_DOC_TEXT_FIELDS);
@@ -1426,20 +1493,13 @@ impl DocMap {
         w.write_u64(replica)?;
         w.write_usize(count)?;
         for (p, f) in &self.texts {
-            let take = if f.tombstone_count() > 0 {
-                if tomb_quota > 0 {
-                    tomb_quota -= 1;
-                    true
-                } else {
-                    false
-                }
-            } else if clean_quota > 0 {
-                clean_quota -= 1;
-                true
+            let quota = if f.tombstone_count() > 0 {
+                &mut tomb_quota
             } else {
-                false
+                &mut clean_quota
             };
-            if take {
+            if *quota > 0 {
+                *quota -= 1;
                 encode_wire_path(&mut w, p)?;
                 f.context().encode_body(&mut w)?;
                 f.deleted_context().encode_body(&mut w)?;
@@ -1454,17 +1514,11 @@ impl DocMap {
     pub fn encode_digest_to_vec(&self, filter: Option<(u8, &[u16])>) -> Result<Vec<u8>, WireError> {
         let mut w = WireWriter::begin(WireTag::DocDigest)?;
         let live = self.fields.live_context();
-        match filter {
-            None => {
-                self.fields.context().encode_body(&mut w)?;
-                live.encode_body(&mut w)?;
-            }
-            Some((depth, buckets)) => {
-                self.fields
-                    .context()
-                    .filter_buckets(depth, buckets)
-                    .encode_body(&mut w)?;
-                live.filter_buckets(depth, buckets).encode_body(&mut w)?;
+        for ctx in [self.fields.context(), &live] {
+            if let Some((depth, buckets)) = filter {
+                ctx.filter_buckets(depth, buckets).encode_body(&mut w)?;
+            } else {
+                ctx.encode_body(&mut w)?;
             }
         }
         let mut w_entries = WireWriter::new();
@@ -1486,7 +1540,8 @@ impl DocMap {
     }
 
     /// Reconstructs a peer's full [`DocDigest`] by combining `self` outside
-    /// `buckets` with `peer_slice` inside `buckets` in one pass.
+    /// `buckets` with `peer_slice` inside `buckets` in one linear two-pointer pass.
+    #[allow(clippy::needless_pass_by_value)]
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn reconstruct_peer_digest(
         &self,
@@ -1506,15 +1561,50 @@ impl DocMap {
                 .exclude_buckets(depth, buckets)
                 .union(&peer_slice.fields.live),
         };
-        let mut texts = peer_slice.texts;
-        for (p, f) in &self.texts {
-            let ex = Fugue::<char>::exclude_digest_buckets(&f.digest(), depth, buckets);
-            if ex.is_empty() {
+        let p = &peer_slice.texts;
+        let s = &self.texts;
+        let mut texts = Vec::new();
+        let (mut ip, mut is) = (0usize, 0usize);
+        while ip < p.len() || is < s.len() {
+            let ord = if is >= s.len() {
+                Ordering::Less
+            } else if ip >= p.len() {
+                Ordering::Greater
+            } else {
+                p[ip].0.cmp(&s[is].0)
+            };
+            let (key, opt_p, opt_s) = match ord {
+                Ordering::Less => {
+                    let r = (&p[ip].0, Some(&p[ip].1), None);
+                    ip += 1;
+                    r
+                }
+                Ordering::Greater => {
+                    let r = (&s[is].0, None, Some(&s[is].1));
+                    is += 1;
+                    r
+                }
+                Ordering::Equal => {
+                    let r = (&p[ip].0, Some(&p[ip].1), Some(&s[is].1));
+                    ip += 1;
+                    is += 1;
+                    r
+                }
+            };
+            let val = if let Some(sf) = opt_s {
+                let ex = Fugue::<char>::exclude_digest_buckets(&sf.digest(), depth, buckets);
+                if let Some(pf) = opt_p {
+                    Fugue::<char>::union_digests(pf, &ex)
+                } else {
+                    ex
+                }
+            } else if let Some(pf) = opt_p {
+                pf.clone()
+            } else {
                 continue;
-            }
-            match texts.binary_search_by(|(tp, _)| tp.as_slice().cmp(p.as_slice())) {
-                Ok(idx) => texts[idx].1 = Fugue::<char>::union_digests(&texts[idx].1, &ex),
-                Err(idx) => texts.insert(idx, (p.clone(), ex)),
+            };
+            if !val.is_empty() {
+                texts.push((key.clone(), val));
             }
         }
         DocDigest { fields, texts }
@@ -1544,33 +1634,19 @@ impl DocMap {
 
             let mut active_count = 0usize;
             for (_, f) in &self.texts {
-                // `pruned ⊆ ctx` and `orphans ⊆ ctx`, so checking `[ctx, deleted, cleared_ro]`
-                // is exact for active_texts(b) without computing `orphan_context()` twice.
-                if fugue_ctxs_have_bucket(
-                    &[f.context(), f.deleted_context(), f.cleared_ro_context()],
-                    depth,
-                    b16,
-                ) {
+                if fugue_has_bucket(f, depth, b16) {
                     active_count += 1;
                 }
             }
             h.update_uleb_usize(active_count);
             for (escaped_path, f) in &self.texts {
-                if !fugue_ctxs_have_bucket(
-                    &[f.context(), f.deleted_context(), f.cleared_ro_context()],
-                    depth,
-                    b16,
-                ) {
+                if !fugue_has_bucket(f, depth, b16) {
                     continue;
                 }
                 let orphans = f.orphan_context();
-                let seg_count = count_escaped_segments(escaped_path)?;
-                h.update_uleb_usize(seg_count);
-                let _ = for_each_escaped_segment(escaped_path, &mut |seg| {
-                    h.update_uleb_usize(seg.len());
-                    h.update(seg);
-                    Ok(())
-                })?;
+                let mut wp = WireWriter::new();
+                encode_wire_path(&mut wp, escaped_path)?;
+                h.update(&wp.into_bytes());
                 for ctx in [
                     f.context(),
                     f.deleted_context(),
@@ -1736,14 +1812,49 @@ impl JoinSemilattice for DocMap {
         self.fields.join(&other.fields);
 
         #[cfg(target_arch = "wasm32")]
-        for (pb, fb) in &other.texts {
-            if fb.is_bottom() {
-                continue;
+        if !other.texts.is_empty() {
+            let a = &self.texts;
+            let b = &other.texts;
+            let mut merged = Vec::new();
+            let (mut ia, mut ib) = (0usize, 0usize);
+            while ia < a.len() || ib < b.len() {
+                let ord = if ib >= b.len() {
+                    Ordering::Less
+                } else if ia >= a.len() {
+                    Ordering::Greater
+                } else {
+                    a[ia].0.cmp(&b[ib].0)
+                };
+                let (key, opt_a, opt_b) = match ord {
+                    Ordering::Less => {
+                        let r = (&a[ia].0, Some(&a[ia].1), None);
+                        ia += 1;
+                        r
+                    }
+                    Ordering::Greater => {
+                        let r = (&b[ib].0, None, Some(&b[ib].1));
+                        ib += 1;
+                        r
+                    }
+                    Ordering::Equal => {
+                        let r = (&a[ia].0, Some(&a[ia].1), Some(&b[ib].1));
+                        ia += 1;
+                        ib += 1;
+                        r
+                    }
+                };
+                let Some(base) = opt_a.or(opt_b) else {
+                    continue;
+                };
+                let mut f = base.clone();
+                if let (Some(_), Some(fb)) = (opt_a, opt_b) {
+                    f.join(fb);
+                }
+                if !f.is_bottom() {
+                    merged.push((key.clone(), f));
+                }
             }
-            match self.find_text(pb) {
-                Ok(idx) => self.texts[idx].1.join(fb),
-                Err(idx) => self.texts.insert(idx, (pb.clone(), fb.clone())),
-            }
+            self.texts = merged;
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1929,13 +2040,9 @@ fn build_doc_merkle(depth: u8, digest: &DocDigest) -> Result<ContextMerkle, Sync
                 if !fugue_digest_has_bucket(fd, depth, b16) {
                     continue;
                 }
-                let seg_count = count_escaped_segments(escaped_path)?;
-                h.update_uleb_usize(seg_count);
-                let _ = for_each_escaped_segment(escaped_path, &mut |seg| {
-                    h.update_uleb_usize(seg.len());
-                    h.update(seg);
-                    Ok(())
-                })?;
+                let mut wp = WireWriter::new();
+                encode_wire_path(&mut wp, escaped_path)?;
+                h.update(&wp.into_bytes());
                 for ctx in [
                     &fd.ctx,
                     &fd.deleted,
@@ -2058,6 +2165,16 @@ fn fugue_ctxs_have_bucket(ctxs: &[&CausalContext], depth: u8, bucket: u16) -> bo
 }
 
 #[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn fugue_has_bucket(f: &Fugue<char>, depth: u8, bucket: u16) -> bool {
+    fugue_ctxs_have_bucket(
+        &[f.context(), f.deleted_context(), f.cleared_ro_context()],
+        depth,
+        bucket,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
 fn fugue_digest_has_bucket(fd: &FugueDigest, depth: u8, bucket: u16) -> bool {
     fugue_ctxs_have_bucket(&[&fd.ctx, &fd.deleted, &fd.cleared_ro], depth, bucket)
 }
@@ -2136,66 +2253,42 @@ impl SyncableCrdt for DocMap {
             ctx: a.fields.ctx.union(&b.fields.ctx),
             live: a.fields.live.union(&b.fields.live),
         };
-        #[cfg(target_arch = "wasm32")]
-        let texts = {
-            let mut merged = a.texts.clone();
-            for (pb, fb) in &b.texts {
-                if fb.is_empty() {
-                    continue;
+        let mut texts: Vec<(Vec<u8>, FugueDigest)> =
+            Vec::with_capacity(a.texts.len().max(b.texts.len()));
+        let (mut ia, mut ib) = (0usize, 0usize);
+        loop {
+            let ord = match (a.texts.get(ia), b.texts.get(ib)) {
+                (Some((pa, _)), Some((pb, _))) => pa.as_slice().cmp(pb.as_slice()),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => break,
+            };
+            match ord {
+                Ordering::Less => {
+                    let (pa, fa) = &a.texts[ia];
+                    if !fa.is_empty() {
+                        texts.push((pa.clone(), fa.clone()));
+                    }
+                    ia += 1;
                 }
-                match merged.binary_search_by(|(p, _)| p.as_slice().cmp(pb.as_slice())) {
-                    Ok(idx) => merged[idx].1 = Fugue::<char>::union_digests(&merged[idx].1, fb),
-                    Err(idx) => merged.insert(idx, (pb.clone(), fb.clone())),
+                Ordering::Greater => {
+                    let (pb, fb) = &b.texts[ib];
+                    if !fb.is_empty() {
+                        texts.push((pb.clone(), fb.clone()));
+                    }
+                    ib += 1;
+                }
+                Ordering::Equal => {
+                    let (pa, fa) = &a.texts[ia];
+                    let u = Fugue::<char>::union_digests(fa, &b.texts[ib].1);
+                    if !u.is_empty() {
+                        texts.push((pa.clone(), u));
+                    }
+                    ia += 1;
+                    ib += 1;
                 }
             }
-            merged
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let texts = {
-            let mut texts: Vec<(Vec<u8>, FugueDigest)> =
-                Vec::with_capacity(a.texts.len().max(b.texts.len()));
-            let (mut ia, mut ib) = (0usize, 0usize);
-            while ia < a.texts.len() || ib < b.texts.len() {
-                match (a.texts.get(ia), b.texts.get(ib)) {
-                    (Some((pa, fa)), Some((pb, fb))) => match pa.cmp(pb) {
-                        Ordering::Less => {
-                            if !fa.is_empty() {
-                                texts.push((pa.clone(), fa.clone()));
-                            }
-                            ia += 1;
-                        }
-                        Ordering::Greater => {
-                            if !fb.is_empty() {
-                                texts.push((pb.clone(), fb.clone()));
-                            }
-                            ib += 1;
-                        }
-                        Ordering::Equal => {
-                            let u = Fugue::<char>::union_digests(fa, fb);
-                            if !u.is_empty() {
-                                texts.push((pa.clone(), u));
-                            }
-                            ia += 1;
-                            ib += 1;
-                        }
-                    },
-                    (Some((pa, fa)), None) => {
-                        if !fa.is_empty() {
-                            texts.push((pa.clone(), fa.clone()));
-                        }
-                        ia += 1;
-                    }
-                    (None, Some((pb, fb))) => {
-                        if !fb.is_empty() {
-                            texts.push((pb.clone(), fb.clone()));
-                        }
-                        ib += 1;
-                    }
-                    (None, None) => break,
-                }
-            }
-            texts
-        };
+        }
         DocDigest { fields, texts }
     }
 

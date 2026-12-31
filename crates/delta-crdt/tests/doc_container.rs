@@ -946,3 +946,164 @@ fn docmap_set_add_wins_and_lww_tiebreak_across_nested_paths() {
     assert_eq!(peer_a, peer_b);
     assert_eq!(peer_a.get_lww(&["app", "theme"]), Some(b"dark".as_slice()));
 }
+
+#[test]
+fn docmap_text_join_union_digests_and_reconstruct_are_linear_on_front_insert_order() {
+    let n = 4_000usize;
+    let mut base = DocMap::new();
+    let mut front = DocMap::new();
+    let mut back = DocMap::new();
+
+    for i in 0..n {
+        let p_base = format!("m_{i:05}");
+        let p_front = format!("a_{i:05}");
+        let p_back = format!("z_{i:05}");
+        let _ = base.text_insert(1, &[&p_base], 0, 'x').unwrap();
+        let _ = front.text_insert(2, &[&p_front], 0, 'a').unwrap();
+        let _ = back.text_insert(3, &[&p_back], 0, 'z').unwrap();
+    }
+
+    // Join front-sorting texts vs append-sorting texts.
+    let mut joined_front = base.clone();
+    joined_front.join(&front);
+    assert_eq!(joined_front.text_field_count(), 2 * n);
+    assert_eq!(joined_front.text_string(&["a_00000"]).as_deref(), Some("a"));
+    assert_eq!(joined_front.text_string(&["m_03999"]).as_deref(), Some("x"));
+
+    let mut joined_back = base.clone();
+    joined_back.join(&back);
+    assert_eq!(joined_back.text_field_count(), 2 * n);
+    assert_eq!(joined_back.text_string(&["z_03999"]).as_deref(), Some("z"));
+
+    // Commutativity check: front.merged(&base) == base.merged(&front).
+    let mut rev_join = front.clone();
+    rev_join.join(&base);
+    assert_eq!(joined_front, rev_join);
+
+    // Linear union_digests with front-sorting paths matches full join digest.
+    let d_base = base.digest();
+    let d_front = front.digest();
+    let u_ab = DocMap::union_digests(&d_base, &d_front);
+    let u_ba = DocMap::union_digests(&d_front, &d_base);
+    assert_eq!(u_ab, u_ba);
+    assert_eq!(u_ab, joined_front.digest());
+
+    // Linear reconstruct_peer_digest with front-sorting peer slice matches exact union.
+    let depth = 4u8;
+    let b2 = delta_crdt::bucket_of(2, depth);
+    let slice = DocMap::filter_digest_buckets(&d_front, depth, &[b2]);
+    let recon = base.reconstruct_peer_digest(depth, &[b2], slice.clone());
+    let expected = DocMap::union_digests(
+        &DocMap::exclude_digest_buckets(&d_base, depth, &[b2]),
+        &slice,
+    );
+    assert_eq!(recon, expected);
+    assert!(
+        recon
+            .texts
+            .windows(2)
+            .all(|w| w[0].0.as_slice() < w[1].0.as_slice()),
+        "reconstructed text paths must remain strictly sorted"
+    );
+}
+
+#[test]
+fn escaped_mutators_reject_malformed_paths_and_invalid_utf8_without_mutation() {
+    let mut doc = DocMap::new();
+    let _ = doc.put_lww(1, &["live", "k"], b"v1".to_vec(), 1).unwrap();
+    let _ = doc.set_insert(1, &["live", "s"], "ok").unwrap();
+    let _ = doc.text_insert(1, &["live", "t"], 0, 'h').unwrap();
+
+    let before = doc.clone();
+    let before_ver = doc.state_version();
+
+    // 17-segment escaped path (exceeds MAX_DOC_DEPTH = 16).
+    let mut too_deep = Vec::new();
+    for i in 0..17 {
+        if i > 0 {
+            too_deep.extend_from_slice(&[0x00, 0x01]);
+        }
+        too_deep.push(b'a');
+    }
+    too_deep.extend_from_slice(&[0x00, 0x00]);
+
+    // 4097-byte escaped path (exceeds MAX_DOC_PATH_BYTES = 4096).
+    let mut too_long = vec![b'a'; MAX_DOC_PATH_BYTES - 1];
+    too_long.extend_from_slice(&[0x00, 0x00]);
+    assert_eq!(too_long.len(), MAX_DOC_PATH_BYTES + 1);
+
+    let malformed_paths: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", vec![]),
+        ("single nul", vec![0x00]),
+        ("unterminated", b"ab".to_vec()),
+        ("single byte unterminated", b"x".to_vec()),
+        ("invalid escape", vec![b'a', 0x00, 0x02, 0x00, 0x00]),
+        ("dangling escape", vec![b'a', 0x00]),
+        ("trailing bytes", b"a\0\0extra".to_vec()),
+        ("too deep", too_deep),
+        ("too long", too_long),
+        ("invalid utf8", vec![0xFF, 0x00, 0x00]),
+        (
+            "split multibyte around escaped nul",
+            vec![0xC3, 0x00, 0xFF, 0xA9, 0x00, 0x00],
+        ),
+    ];
+
+    for (label, bad) in &malformed_paths {
+        assert!(
+            doc.put_lww_escaped(2, bad, b"val".to_vec(), 2).is_err(),
+            "put_lww_escaped accepted {label}"
+        );
+        assert!(
+            doc.set_insert_escaped(2, bad, b"elem").is_err(),
+            "set_insert_escaped accepted {label}"
+        );
+        assert!(
+            doc.set_remove_escaped(bad, b"elem").is_err(),
+            "set_remove_escaped accepted {label}"
+        );
+        assert!(
+            doc.text_insert_escaped(2, bad.clone(), 0, &['a']).is_err(),
+            "text_insert_escaped accepted {label}"
+        );
+        assert!(
+            doc.text_delete_escaped(bad.clone(), 0).is_err(),
+            "text_delete_escaped accepted {label}"
+        );
+        assert!(
+            doc.remove_path_escaped(bad).is_err(),
+            "remove_path_escaped accepted {label}"
+        );
+        assert_eq!(doc, before, "state mutated on {label}");
+        assert_eq!(doc.state_version(), before_ver, "version bumped on {label}");
+    }
+
+    // Invalid UTF-8 Set elements rejected on valid escaped paths without mutation.
+    assert_eq!(
+        doc.set_insert_escaped(2, b"t\0\0", &[0xFF]),
+        Err(DocError::InvalidUtf8)
+    );
+    assert_eq!(
+        doc.set_remove_escaped(b"t\0\0", &[0x80, 0xFF]),
+        Err(DocError::InvalidUtf8)
+    );
+    assert_eq!(doc, before);
+    assert_eq!(doc.state_version(), before_ver);
+
+    // Document remains wire-canonical and decodable.
+    let enc = doc.encode_to_vec().unwrap();
+    assert_eq!(DocMap::decode_from_slice(&enc).unwrap(), before);
+
+    // Valid canonical escaped path with embedded NUL and UTF-8 succeeds and roundtrips.
+    let valid_esc = b"a\0\xFFb\0\0";
+    let _ = doc
+        .put_lww_escaped(2, valid_esc, b"ok".to_vec(), 9)
+        .unwrap();
+    let _ = doc
+        .set_insert_escaped(2, "€\0\0".as_bytes(), "λ".as_bytes())
+        .unwrap();
+    let enc2 = doc.encode_to_vec().unwrap();
+    assert_eq!(DocMap::decode_from_slice(&enc2).unwrap(), doc);
+    let _ = doc.remove_path_escaped(valid_esc).unwrap();
+    assert!(doc.get_lww_escaped(valid_esc).is_none());
+}

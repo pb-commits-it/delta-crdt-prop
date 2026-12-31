@@ -2,11 +2,12 @@
 //! bounded dot-store sync, and the `SyncSession` wire protocol.
 
 use delta_crdt::{
-    AckSlice, AwOrSet, CausalContext, CausalDigest, DeltaCrdt, Dot, Fugue, FugueDigest,
-    JoinSemilattice, LwwMap, MAX_NEGOTIATION_ROUNDS, MIN_SYNC_CHUNK_BYTES, MerkleCache, MvRegister,
-    Sha256, Side, StabilityTracker, SyncConfig, SyncError, SyncFrame, SyncSession, SyncableCrdt,
-    WireDecode, WireEncode, WireError, WireTag, WireWriter, bucket_of, route_key, sha256,
-    sha256_hex, sync_bidirectional, sync_unidirectional,
+    AckSlice, AwOrSet, CausalContext, CausalDigest, DEFAULT_MAX_SESSION_SLICE_BYTES, DeltaCrdt,
+    Dot, Fugue, FugueDigest, JoinSemilattice, LwwMap, MAX_NEGOTIATION_ROUNDS, MAX_WIRE_BYTES,
+    MIN_SYNC_CHUNK_BYTES, MerkleCache, MvRegister, Sha256, Side, StabilityTracker, SyncConfig,
+    SyncError, SyncFrame, SyncSession, SyncableCrdt, WireDecode, WireEncode, WireError, WireTag,
+    WireWriter, bucket_of, route_key, sha256, sha256_hex, sync_bidirectional,
+    sync_bidirectional_with_configs, sync_unidirectional, sync_unidirectional_with_configs,
 };
 
 #[test]
@@ -928,6 +929,7 @@ fn merkle_cache_tracks_state_version_and_rate_limits_hello_and_negotiation() {
         depth: 4,
         max_chunk_bytes: 4096,
         max_hellos_per_session: 3,
+        ..SyncConfig::default()
     };
     let mut responder = SyncSession::<Fugue<char>>::new_responder(cfg).unwrap();
     let hello = SyncFrame::Hello {
@@ -961,6 +963,7 @@ fn merkle_cache_tracks_state_version_and_rate_limits_hello_and_negotiation() {
         depth: 4,
         max_chunk_bytes: 4096,
         max_hellos_per_session: MAX_NEGOTIATION_ROUNDS + 10,
+        ..SyncConfig::default()
     };
     let mut resp_neg = SyncSession::<Fugue<char>>::new_responder(cfg_neg).unwrap();
     for _ in 0..MAX_NEGOTIATION_ROUNDS {
@@ -1038,4 +1041,292 @@ fn causal_context_bucket_helpers_partition_and_validate() {
     assert!(!ctx.all_replicas_in_buckets(depth, &[3, 3]));
     assert!(!ctx.all_replicas_in_buckets(depth, &[16]));
     assert_eq!(CausalDigest::default().ctx, CausalContext::new());
+}
+
+fn find_replica_for_bucket(depth: u8, target_bucket: u16) -> u64 {
+    for r in 1u64..100_000 {
+        if bucket_of(r, depth) == target_bucket {
+            return r;
+        }
+    }
+    panic!("no replica found for bucket {target_bucket} at depth {depth}");
+}
+
+fn build_large_single_bucket_slice(depth: u8, bucket: u16, intervals: u64) -> Vec<u8> {
+    let replica = find_replica_for_bucket(depth, bucket);
+    let mut ctx = CausalContext::new();
+    for i in 0..intervals {
+        // Odd sequence numbers produce disjoint 1-dot intervals so wire size scales cleanly.
+        ctx.insert_dot(Dot::new(replica, i * 2 + 1).unwrap());
+    }
+    let digest = CausalDigest {
+        ctx: ctx.clone(),
+        live: ctx,
+    };
+    digest.encode_to_vec().unwrap()
+}
+
+#[test]
+fn session_slice_byte_cap_rejects_streaming_responder_and_merges_linearly() {
+    assert_eq!(DEFAULT_MAX_SESSION_SLICE_BYTES, MAX_WIRE_BYTES);
+
+    let mut sender = AwOrSet::<String>::new();
+    let _ = sender.insert(1, "seed".to_string()).unwrap();
+
+    // Configure an explicit 512 KiB cumulative session slice byte budget.
+    let cap = 512 * 1024;
+    let cfg = SyncConfig {
+        depth: 8,
+        max_chunk_bytes: 512 * 1024,
+        max_session_slice_bytes: cap,
+        ..SyncConfig::default()
+    };
+    let mut init = SyncSession::<AwOrSet<String>>::new_initiator(cfg).unwrap();
+    let _hello = init.start(&sender).unwrap();
+
+    // Steer initiator down to depth-8 leaf slices using all-differing probes at levels 2 and 6.
+    let probe2 = SyncFrame::Probe {
+        target: WireTag::AwOrSet,
+        level: 2,
+        entries: (0u16..4).map(|p| (p, [0xAA; 32])).collect(),
+        max_chunk_bytes: Some(cfg.max_chunk_bytes),
+    };
+    let reply4 = init.step_initiator(&sender, &probe2).unwrap().unwrap();
+    assert!(matches!(reply4, SyncFrame::Probe { level: 4, .. }));
+
+    let probe6 = SyncFrame::Probe {
+        target: WireTag::AwOrSet,
+        level: 6,
+        entries: (0u16..64).map(|p| (p, [0xBB; 32])).collect(),
+        max_chunk_bytes: None,
+    };
+    let reply8 = init.step_initiator(&sender, &probe6).unwrap().unwrap();
+    assert!(matches!(reply8, SyncFrame::Probe { level: 8, .. }));
+
+    // Stream valid single-bucket slices (~150 KiB each); cap (512 KiB) must reject on the 4th slice.
+    let mut rejected = false;
+    let mut accepted = 0usize;
+    for bucket in 0u16..16 {
+        let slice_bytes = build_large_single_bucket_slice(8, bucket, 20_000);
+        assert!(
+            slice_bytes.len() > 100_000 && slice_bytes.len() < 300_000,
+            "unexpected slice size: {}",
+            slice_bytes.len()
+        );
+        let frame = SyncFrame::DigestSlice {
+            target: WireTag::AwOrSet,
+            depth: 8,
+            root_hash: [0xCC; 32],
+            more_batches: true,
+            more_parts: false,
+            part: 0,
+            buckets: vec![bucket],
+            digest_bytes: slice_bytes,
+        };
+        match init.step_initiator(&sender, &frame) {
+            Ok(Some(SyncFrame::PullSlice { .. })) => {
+                accepted += 1;
+                assert!(init.slice_bytes_received() <= cap);
+            }
+            Err(SyncError::Wire(WireError::PayloadTooLarge)) => {
+                rejected = true;
+                assert!(init.slice_bytes_received() <= cap);
+                break;
+            }
+            other => panic!("unexpected step result at bucket {bucket}: {other:?}"),
+        }
+    }
+    assert!(rejected, "malicious responder must be rejected at cap");
+    assert!((1..=4).contains(&accepted), "accepted={accepted}");
+
+    // Verify Ack slice bytes also count against the same cumulative session cap.
+    let mut big_sender = AwOrSet::<String>::new();
+    for i in 0u64..80 {
+        let _ = big_sender
+            .insert(i + 1, format!("val-{i}-{}", "x".repeat(40)))
+            .unwrap();
+    }
+    let mut small_recv = AwOrSet::<String>::new();
+    let tiny_cap_cfg = SyncConfig {
+        depth: 4,
+        max_chunk_bytes: 1024,
+        max_session_slice_bytes: 64,
+        ..SyncConfig::default()
+    };
+    let res = sync_unidirectional(&big_sender, &mut small_recv, &tiny_cap_cfg);
+    assert_eq!(res, Err(SyncError::Wire(WireError::PayloadTooLarge)));
+
+    // Verify linear multi-batch digest merge across all 256 buckets completes quickly.
+    let mut batches = Vec::with_capacity(256);
+    for b in 0u16..256 {
+        let raw = build_large_single_bucket_slice(8, b, 200);
+        batches.push(CausalDigest::decode_from_slice(&raw).unwrap());
+    }
+    let merged = AwOrSet::<String>::merge_digests(batches).unwrap();
+    assert_eq!(merged.ctx.interval_count(), 256 * 200);
+    assert_eq!(merged.live.interval_count(), 256 * 200);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn asymmetric_max_chunk_bytes_converges_in_both_directions_with_strict_frame_cap() {
+    // 1. Verify Probe roundtrip with both Some and None max_chunk_bytes and encoded_len parity.
+    for mc in [None, Some(1024), Some(65_536)] {
+        let frame = SyncFrame::Probe {
+            target: WireTag::AwOrSet,
+            level: 2,
+            entries: vec![(0, [0x11; 32]), (3, [0x22; 32])],
+            max_chunk_bytes: mc,
+        };
+        let enc = frame.encode_to_vec().unwrap();
+        assert_eq!(frame.encoded_len(), enc.len());
+        assert_eq!(SyncFrame::decode_from_slice(&enc).unwrap(), frame);
+    }
+
+    // 2. Bulk asymmetric sync across depth 4 and depth 8 in BOTH directions:
+    //    (512 KiB initiator -> 1 KiB responder) AND (1 KiB initiator -> 512 KiB responder).
+    let mut base_a = AwOrSet::<String>::new();
+    for r in 1u64..=3_000 {
+        let _ = base_a.insert(r, format!("e{r}")).unwrap();
+    }
+    let base_b = base_a.clone();
+    for r in 3_001u64..=3_064 {
+        let _ = base_a.insert(r, format!("extra-{r}")).unwrap();
+    }
+
+    for depth in [4u8, 8u8] {
+        let cfg_big = SyncConfig {
+            depth,
+            max_chunk_bytes: 512 * 1024,
+            ..SyncConfig::default()
+        };
+        let cfg_small = SyncConfig {
+            depth,
+            max_chunk_bytes: MIN_SYNC_CHUNK_BYTES,
+            ..SyncConfig::default()
+        };
+
+        for (name, init_cfg, resp_cfg) in [
+            ("512KiB->1KiB", cfg_big, cfg_small),
+            ("1KiB->512KiB", cfg_small, cfg_big),
+        ] {
+            let mut recv = base_b.clone();
+            let mut init = SyncSession::<AwOrSet<String>>::new_initiator(init_cfg).unwrap();
+            let mut resp = SyncSession::<AwOrSet<String>>::new_responder(resp_cfg).unwrap();
+            let mut cur = init.start(&base_a).unwrap();
+            let mut to_resp = true;
+            let mut max_seen = 0usize;
+            let mut frame_count = 0usize;
+
+            loop {
+                let enc = cur.encode_to_vec().unwrap();
+                assert_eq!(
+                    cur.encoded_len(),
+                    enc.len(),
+                    "encoded_len mismatch for {name} d={depth}"
+                );
+                assert!(
+                    enc.len() <= MIN_SYNC_CHUNK_BYTES,
+                    "{name} d={depth} frame #{frame_count} exceeded 1024 B: {} B",
+                    enc.len()
+                );
+                max_seen = max_seen.max(enc.len());
+                frame_count += 1;
+                let dec = SyncFrame::decode_from_slice(&enc).unwrap();
+                let next = if to_resp {
+                    resp.step(&mut recv, &dec).unwrap()
+                } else {
+                    init.step_initiator(&base_a, &dec).unwrap()
+                };
+                to_resp = !to_resp;
+                match next {
+                    Some(f) => cur = f,
+                    None => break,
+                }
+            }
+            assert!(init.is_done() && resp.is_done());
+            assert_eq!(init.agreed_max_chunk_bytes(), MIN_SYNC_CHUNK_BYTES);
+            assert_eq!(resp.agreed_max_chunk_bytes(), MIN_SYNC_CHUNK_BYTES);
+            assert!(max_seen <= MIN_SYNC_CHUNK_BYTES);
+            assert_eq!(recv, base_a, "{name} d={depth} did not converge");
+        }
+    }
+
+    // 3. Asymmetric large-element case: 512 KiB initiator -> 4 KiB responder with 2 KiB elements.
+    let mut big_a = AwOrSet::<String>::new();
+    let mut big_b = AwOrSet::<String>::new();
+    for i in 0..4u64 {
+        let _ = big_a.insert(i + 1, "A".repeat(2_000)).unwrap();
+        let _ = big_b.insert(i + 10, "B".repeat(2_000)).unwrap();
+    }
+    let cfg_512k = SyncConfig {
+        depth: 4,
+        max_chunk_bytes: 512 * 1024,
+        ..SyncConfig::default()
+    };
+    let cfg_4k = SyncConfig {
+        depth: 4,
+        max_chunk_bytes: 4096,
+        ..SyncConfig::default()
+    };
+    let _ = sync_bidirectional_with_configs(&mut big_a, &mut big_b, &cfg_512k, &cfg_4k).unwrap();
+    assert_eq!(big_a, big_b);
+
+    // 4. Atomic item larger than responder's 1 KiB cap fails closed with InvalidChunkSize (never delivers oversized frame).
+    let mut huge_item = AwOrSet::<String>::new();
+    let _ = huge_item.insert(1, "Z".repeat(4_096)).unwrap();
+    let mut empty_recv = AwOrSet::<String>::new();
+    let cfg_1k = SyncConfig {
+        depth: 4,
+        max_chunk_bytes: MIN_SYNC_CHUNK_BYTES,
+        ..SyncConfig::default()
+    };
+    assert_eq!(
+        sync_unidirectional_with_configs(&huge_item, &mut empty_recv, &cfg_512k, &cfg_1k),
+        Err(SyncError::InvalidChunkSize)
+    );
+    assert!(empty_recv.is_empty());
+
+    // 5. Reject missing/inflated max_chunk_bytes on first Probe and oversized inbound frames.
+    let mut init = SyncSession::<AwOrSet<String>>::new_initiator(cfg_4k).unwrap();
+    let _ = init.start(&big_a).unwrap();
+    let missing_mc = SyncFrame::Probe {
+        target: WireTag::AwOrSet,
+        level: 2,
+        entries: (0u16..4).map(|p| (p, [0x99; 32])).collect(),
+        max_chunk_bytes: None,
+    };
+    assert_eq!(
+        init.step_initiator(&big_a, &missing_mc),
+        Err(SyncError::ProtocolViolation)
+    );
+    let inflated_mc = SyncFrame::Probe {
+        target: WireTag::AwOrSet,
+        level: 2,
+        entries: (0u16..4).map(|p| (p, [0x99; 32])).collect(),
+        max_chunk_bytes: Some(8192),
+    };
+    assert_eq!(
+        init.step_initiator(&big_a, &inflated_mc),
+        Err(SyncError::InvalidChunkSize)
+    );
+
+    let mut resp = SyncSession::<AwOrSet<String>>::new_responder(cfg_1k).unwrap();
+    let hello = SyncFrame::Hello {
+        target: WireTag::AwOrSet,
+        depth: 1,
+        root_hash: [0x11; 32],
+        max_chunk_bytes: 512 * 1024,
+    };
+    let _ = resp.step(&mut empty_recv, &hello).unwrap();
+    let oversized_delta = SyncFrame::DeltaChunk {
+        target: WireTag::AwOrSet,
+        seq: 1,
+        complete: true,
+        delta_bytes: vec![0u8; 2048],
+    };
+    assert_eq!(
+        resp.step(&mut empty_recv, &oversized_delta),
+        Err(SyncError::InvalidChunkSize)
+    );
 }

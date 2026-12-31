@@ -380,6 +380,7 @@ fn build_valid_message(tag_idx: usize, rng: &mut SimRng) -> Vec<u8> {
                     target,
                     level: 2,
                     entries: vec![(0, hash), (3, [0x22; 32])],
+                    max_chunk_bytes: if (val_n & 1) == 0 { Some(4096) } else { None },
                 },
                 3 => SyncFrame::RequestSlice {
                     target,
@@ -499,7 +500,7 @@ fn check_roundtrip<T: WireDecode + PartialEq>(payload: &[u8]) -> (bool, bool) {
             .expect("valid decoded value must re-encode");
         let redecoded =
             T::decode_from_slice(&reencoded).expect("re-encoded value must re-decode cleanly");
-        (true, redecoded == val)
+        (true, reencoded.as_slice() == payload && redecoded == val)
     } else {
         (false, false)
     }
