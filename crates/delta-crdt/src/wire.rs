@@ -46,6 +46,10 @@ pub enum WireTag {
     DocDigest = 0x0B,
     /// Authenticated per-replica causal-stability gossip report for [`crate::DocMap`].
     DocStabilityReport = 0x0C,
+    /// Deterministic header-bound SHA-256 integrity-checked CRDT checkpoint.
+    Snapshot = 0x0D,
+    /// Append-only header- and frame-header-verified SHA-256 hash-chained delta log.
+    DeltaLog = 0x0E,
 }
 
 impl WireTag {
@@ -65,6 +69,8 @@ impl WireTag {
             0x0A => Ok(Self::DocMap),
             0x0B => Ok(Self::DocDigest),
             0x0C => Ok(Self::DocStabilityReport),
+            0x0D => Ok(Self::Snapshot),
+            0x0E => Ok(Self::DeltaLog),
             _ => Err(WireError::InvalidData),
         }
     }

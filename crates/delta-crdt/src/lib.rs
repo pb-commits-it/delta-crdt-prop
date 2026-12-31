@@ -48,6 +48,7 @@ pub mod map;
 pub mod mvreg;
 mod order;
 pub mod stability;
+pub mod storage;
 pub mod sync;
 pub mod wire;
 
@@ -66,6 +67,12 @@ pub use lwwmap::{LwwMap, LwwValue};
 pub use map::OrderedMap;
 pub use mvreg::MvRegister;
 pub use stability::{StabilityReport, StabilityTracker};
+pub use storage::{
+    DELTA_LOG_FRAME_HEADER_LEN, DELTA_LOG_FRAME_MAGIC, DELTA_LOG_FRAME_TRAILER_LEN,
+    DELTA_LOG_HEADER_LEN, DeltaLog, DeltaLogHeader, DeltaLogRecord, DeltaLogRecovery,
+    DeltaLogSalvage, DeltaLogSegment, SNAPSHOT_HEADER_LEN, Snapshot, StorageError, StorageLimits,
+    delta_log_genesis_hash, snapshot_digest,
+};
 pub use sync::{
     AckSlice, ContextMerkle, DEFAULT_MAX_HELLOS_PER_SESSION, DEFAULT_MERKLE_DEPTH,
     MAX_MERKLE_DEPTH, MAX_NEGOTIATION_ROUNDS, MAX_SLICE_FRAME_OVERHEAD, MAX_SYNC_CHUNK_BYTES,
