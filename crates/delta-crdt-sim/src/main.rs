@@ -1,5 +1,6 @@
-//! CLI entrypoint for `delta-crdt-sim`: deterministic 8-peer chaos proofs,
-//! semilattice & wire fuzzing, CPU benchmarks, and canonical wire vectors.
+//! CLI entrypoint for `delta-crdt-sim`: deterministic 8-peer chaos &
+//! Byzantine proofs, 14-tag semilattice & wire fuzzing, CPU benchmarks, and
+//! canonical wire vectors.
 
 #![forbid(unsafe_code)]
 
@@ -7,19 +8,23 @@ use std::env;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use delta_crdt::{AwOrSet, Fugue, LwwMap, MvRegister, WireEncode};
+use delta_crdt::{
+    AwOrSet, DeltaLog, DocMap, Fugue, LwwMap, MvRegister, Snapshot, StorageLimits, SyncFrame,
+    WireEncode, WireTag,
+};
 use delta_crdt_sim::{
-    ChaosConfig, CrdtChaosSummary, FuzzConfig, run_adversarial_report, run_benchmarks,
-    run_chaos_proof, run_lattice_fuzz,
+    ByzantineConfig, ChaosConfig, CrdtChaosSummary, FuzzConfig, run_adversarial_report,
+    run_benchmarks, run_byzantine_proof, run_chaos_proof, run_lattice_fuzz,
 };
 
 fn usage() {
     eprintln!(
         "Usage: delta-crdt-sim <subcommand> [options]\n\n\
          Subcommands:\n  \
-         chaos-proof   [--peers N] [--ops N] [--seed N] [--drop-pct N] [--dup-pct N] [--max-delay N]\n  \
-         lattice-fuzz  [--trials N] [--wire-cases N] [--seed N]\n  \
-         bench-report  [--samples N]\n  \
+         chaos-proof      [--peers N] [--ops N] [--seed N] [--drop-pct N] [--dup-pct N] [--max-delay N]\n  \
+         byzantine-proof  [--peers N] [--byzantine N] [--ops N] [--seed N] [--drop-pct N] [--dup-pct N] [--max-delay N]\n  \
+         lattice-fuzz     [--trials N] [--wire-cases N] [--seed N]\n  \
+         bench-report     [--samples N]\n  \
          adversarial-report\n  \
          wire-vectors"
     );
@@ -132,6 +137,78 @@ fn cmd_chaos_proof(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+fn cmd_byzantine_proof(args: &[String]) -> Result<ExitCode, String> {
+    let mut cfg = ByzantineConfig::default();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--peers" => cfg.peers = parse_usize_arg(args, &mut idx, "--peers")?,
+            "--byzantine" => {
+                cfg.byzantine_peers = parse_usize_arg(args, &mut idx, "--byzantine")?;
+            }
+            "--ops" => cfg.total_ops = parse_usize_arg(args, &mut idx, "--ops")?,
+            "--seed" => cfg.seed = parse_u64_arg(args, &mut idx, "--seed")?,
+            "--drop-pct" => cfg.drop_pct = parse_u8_arg(args, &mut idx, "--drop-pct")?,
+            "--dup-pct" => cfg.dup_pct = parse_u8_arg(args, &mut idx, "--dup-pct")?,
+            "--max-delay" => cfg.max_delay_ticks = parse_u64_arg(args, &mut idx, "--max-delay")?,
+            other => return Err(format!("unknown option: {other}")),
+        }
+        idx += 1;
+    }
+
+    let t0 = Instant::now();
+    let rep = run_byzantine_proof(&cfg);
+    let secs = t0.elapsed().as_secs_f64();
+    #[allow(clippy::cast_precision_loss)]
+    let ops_per_sec = if secs > 0.0 {
+        (cfg.total_ops as f64) / secs
+    } else {
+        0.0
+    };
+
+    println!(
+        "=== delta-crdt-sim byzantine-proof (peers={}, honest={}, byzantine={}, ops={}, seed={:#x}) ===",
+        rep.config.peers,
+        rep.honest_peers,
+        rep.config.byzantine_peers,
+        rep.config.total_ops,
+        rep.config.seed
+    );
+    println!("elapsed: {secs:.3} s ({ops_per_sec:.0} ops/s)");
+    print_crdt_row("AW-ORSet", &rep.aworset);
+    print_crdt_row("MV-Register", &rep.mvreg);
+    print_crdt_row("LWW-Map", &rep.lwwmap);
+    print_crdt_row("Fugue", &rep.fugue);
+    print_crdt_row("DocMap", &rep.docmap);
+    println!(
+        "faults: malformed_rejected={} forged_reports={}/{} stranded_repaired={}/{} remaining_stranded={} cycles_joined={} spoofed_sync={} tampered_restarts={} torn_tail_recoveries={}",
+        rep.malformed_deltas_rejected,
+        rep.forged_reports_rejected,
+        rep.forged_report_honest_row_unchanged,
+        rep.stranded_nodes_repaired,
+        rep.premature_gc_stranded_nodes,
+        rep.remaining_stranded_nodes,
+        rep.cycle_deltas_joined,
+        rep.spoofed_sync_frames_rejected,
+        rep.crash_restarts_with_tampered_storage,
+        rep.torn_tail_recoveries
+    );
+    println!(
+        "drain_to_empty: fugue=(tomb={} nodes={}) doc=(tomb={} text_nodes={})",
+        rep.fugue_drain_tombstones,
+        rep.fugue_drain_nodes,
+        rep.doc_drain_tombstones,
+        rep.doc_drain_text_nodes
+    );
+    println!("honest_all_converged: {}", rep.honest_all_converged);
+
+    if rep.all_guards_passed() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
+}
+
 fn cmd_lattice_fuzz(args: &[String]) -> Result<ExitCode, String> {
     let mut cfg = FuzzConfig::default();
     let mut idx = 0usize;
@@ -162,9 +239,12 @@ fn cmd_lattice_fuzz(args: &[String]) -> Result<ExitCode, String> {
         rep.wire_accepted_valid,
         rep.wire_roundtrip_verified
     );
-    if rep.wire_accepted_valid == rep.wire_roundtrip_verified {
+    println!("tag_accepted_14: {:?}", rep.tag_accepted);
+    println!("tag_rejected_14: {:?}", rep.tag_rejected);
+    if rep.is_non_vacuous() {
         Ok(ExitCode::SUCCESS)
     } else {
+        eprintln!("FAIL: non-vacuity or roundtrip guard failed for lattice-fuzz");
         Ok(ExitCode::FAILURE)
     }
 }
@@ -243,10 +323,50 @@ fn cmd_wire_vectors() -> ExitCode {
     let mut f = Fugue::<char>::new();
     let _ = f.insert(1, 0, 'A').expect("fugue");
 
+    let mut doc = DocMap::new();
+    let _ = doc
+        .put_lww(1, &["meta", "k"], b"v".to_vec(), 7)
+        .expect("doc lww");
+    let _ = doc.set_insert(1, &["tags"], "ok").expect("doc set");
+    let _ = doc.text_insert(1, &["body"], 0, 'A').expect("doc txt");
+    let doc_wire = doc.encode_to_vec().expect("enc");
+    let doc_rep = doc.stability_report(1);
+    let hello = SyncFrame::Hello {
+        target: WireTag::DocMap,
+        depth: 4,
+        root_hash: [0x11; 32],
+        max_chunk_bytes: 512 * 1024,
+    };
+    let insync = SyncFrame::InSync {
+        target: WireTag::DocMap,
+        root_hash: [0x22; 32],
+    };
+    let snap = Snapshot::capture(1, &doc).expect("snap");
+    let mut dlog = DeltaLog::from_snapshot(&snap);
+    let d_next = doc.text_insert(1, &["body"], 1, 'B').expect("doc txt2");
+    let _ = dlog
+        .append_delta(&d_next, &StorageLimits::default())
+        .expect("dlog append");
+
     println!("aworset={}", to_hex(&s.encode_to_vec().expect("enc")));
     println!("mvreg={}", to_hex(&r.encode_to_vec().expect("enc")));
     println!("lwwmap={}", to_hex(&m.encode_to_vec().expect("enc")));
     println!("fugue={}", to_hex(&f.encode_to_vec().expect("enc")));
+    println!("docmap={}", to_hex(&doc_wire));
+    println!(
+        "docreport={}",
+        to_hex(&doc_rep.encode_to_vec().expect("enc"))
+    );
+    println!(
+        "syncframe_hello={}",
+        to_hex(&hello.encode_to_vec().expect("enc"))
+    );
+    println!(
+        "syncframe_insync={}",
+        to_hex(&insync.encode_to_vec().expect("enc"))
+    );
+    println!("snapshot={}", to_hex(&snap.encode_to_vec().expect("enc")));
+    println!("deltalog={}", to_hex(&dlog.encode_to_vec().expect("enc")));
     ExitCode::SUCCESS
 }
 
@@ -259,6 +379,7 @@ fn main() -> ExitCode {
 
     let result = match cmd.as_str() {
         "chaos-proof" => cmd_chaos_proof(rest),
+        "byzantine-proof" => cmd_byzantine_proof(rest),
         "lattice-fuzz" => cmd_lattice_fuzz(rest),
         "bench-report" => cmd_bench_report(rest),
         "adversarial-report" => Ok(cmd_adversarial_report()),
