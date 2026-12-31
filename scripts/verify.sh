@@ -22,6 +22,17 @@ if [ -d "${ROOT}/.github/workflows" ]; then
   exit 1
 fi
 
+OFFLINE="${DELTA_CRDT_OFFLINE:-0}"
+RUN_BENCH="${DELTA_CRDT_RUN_BENCH:-0}"
+CARGO_EXTRA_FLAGS=()
+NPM_EXTRA_FLAGS=()
+if [ "${OFFLINE}" = "1" ]; then
+  export RUSTUP_AUTO_INSTALL=0
+  export CARGO_NET_OFFLINE=true
+  CARGO_EXTRA_FLAGS+=(--offline)
+  NPM_EXTRA_FLAGS+=(--offline)
+fi
+
 MSRV_TOOLCHAIN="${DELTA_CRDT_MSRV:-1.85.0}"
 STABLE_TOOLCHAIN="${DELTA_CRDT_STABLE:-stable}"
 MAX_WASM_BYTES=61440
@@ -48,11 +59,17 @@ WASM_OPT_FLAGS=(
   --enable-reference-types
 )
 
+echo "==> [verify] shell syntax check (bash -n)"
+bash -n "${ROOT}/scripts/verify.sh"
+bash -n "${ROOT}/scripts/security.sh"
+bash -n "${ROOT}/scripts/install_toolchain.sh"
+bash -n "${ROOT}/scripts/test_verify_target_dir.sh"
+
 build_and_check_wasm() {
   local tc="$1"
   local out_file="$2"
-  cargo "+${tc}" clippy --locked -p delta-crdt-wasm --target wasm32-unknown-unknown -- -D warnings
-  cargo "+${tc}" build --locked --profile wasm-release --target wasm32-unknown-unknown -p delta-crdt-wasm
+  cargo "+${tc}" clippy --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} -p delta-crdt-wasm --target wasm32-unknown-unknown -- -D warnings
+  cargo "+${tc}" build --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} --profile wasm-release --target wasm32-unknown-unknown -p delta-crdt-wasm
   local raw_in="${TARGET_DIR}/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.wasm"
   "${CACHE_ROOT}/bin/wasm-opt" "${WASM_OPT_FLAGS[@]}" "${raw_in}" -o "${out_file}"
   local raw_sz gzip_sz
@@ -69,10 +86,10 @@ build_and_check_wasm_full() {
   local tc="$1"
   local out_file="$2"
   local limit="$3"
-  cargo "+${tc}" clippy --locked -p delta-crdt-wasm --features full --all-targets -- -D warnings
-  cargo "+${tc}" test --locked -p delta-crdt-wasm --features full --all-targets
-  cargo "+${tc}" clippy --locked -p delta-crdt-wasm --features full --target wasm32-unknown-unknown -- -D warnings
-  cargo "+${tc}" build --locked --profile wasm-release --target wasm32-unknown-unknown -p delta-crdt-wasm --features full
+  cargo "+${tc}" clippy --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} -p delta-crdt-wasm --features full --all-targets -- -D warnings
+  cargo "+${tc}" test --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} -p delta-crdt-wasm --features full --all-targets
+  cargo "+${tc}" clippy --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} -p delta-crdt-wasm --features full --target wasm32-unknown-unknown -- -D warnings
+  cargo "+${tc}" build --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} --profile wasm-release --target wasm32-unknown-unknown -p delta-crdt-wasm --features full
   local raw_in="${TARGET_DIR}/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.wasm"
   "${CACHE_ROOT}/bin/wasm-opt" "${WASM_OPT_FLAGS[@]}" "${raw_in}" -o "${out_file}"
   local raw_sz gzip_sz
@@ -89,17 +106,17 @@ echo "==> [verify] rustfmt check (${STABLE_TOOLCHAIN})"
 cargo "+${STABLE_TOOLCHAIN}" fmt --all -- --check
 
 echo "==> [verify] MSRV (${MSRV_TOOLCHAIN}) clippy, tests, doctests & no_std wasm32 build"
-cargo "+${MSRV_TOOLCHAIN}" clippy --locked --workspace --all-targets -- -D warnings
-cargo "+${MSRV_TOOLCHAIN}" test --locked --workspace --all-targets
-cargo "+${MSRV_TOOLCHAIN}" test --locked --workspace --doc
-cargo "+${MSRV_TOOLCHAIN}" build --locked -p delta-crdt --no-default-features --target wasm32-unknown-unknown
+cargo "+${MSRV_TOOLCHAIN}" clippy --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} --workspace --all-targets -- -D warnings
+cargo "+${MSRV_TOOLCHAIN}" test --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} --workspace --all-targets
+cargo "+${MSRV_TOOLCHAIN}" test --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} --workspace --doc
+cargo "+${MSRV_TOOLCHAIN}" build --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} -p delta-crdt --no-default-features --target wasm32-unknown-unknown
 
 echo "==> [verify] stable (${STABLE_TOOLCHAIN}) clippy, tests, doctests, no_std wasm32 & release build"
-cargo "+${STABLE_TOOLCHAIN}" clippy --locked --workspace --all-targets -- -D warnings
-cargo "+${STABLE_TOOLCHAIN}" test --locked --workspace --all-targets
-cargo "+${STABLE_TOOLCHAIN}" test --locked --workspace --doc
-cargo "+${STABLE_TOOLCHAIN}" build --locked -p delta-crdt --no-default-features --target wasm32-unknown-unknown
-cargo "+${STABLE_TOOLCHAIN}" build --locked --workspace --release
+cargo "+${STABLE_TOOLCHAIN}" clippy --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} --workspace --all-targets -- -D warnings
+cargo "+${STABLE_TOOLCHAIN}" test --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} --workspace --all-targets
+cargo "+${STABLE_TOOLCHAIN}" test --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} --workspace --doc
+cargo "+${STABLE_TOOLCHAIN}" build --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} -p delta-crdt --no-default-features --target wasm32-unknown-unknown
+cargo "+${STABLE_TOOLCHAIN}" build --locked ${CARGO_EXTRA_FLAGS[@]+"${CARGO_EXTRA_FLAGS[@]}"} --workspace --release
 
 if [ -d "${ROOT}/crates/delta-crdt-wasm" ]; then
   "${ROOT}/scripts/install_toolchain.sh" wasm
@@ -117,12 +134,18 @@ if [ -d "${ROOT}/crates/delta-crdt-wasm" ]; then
     echo "==> [verify] TypeScript SDK clean install, typecheck & Node WASM test suite"
     (
       CDPATH='' cd -- "${ROOT}/ts"
-      npm ci --include=dev --no-audit --no-fund --ignore-scripts
+      npm ci ${NPM_EXTRA_FLAGS[@]+"${NPM_EXTRA_FLAGS[@]}"} --include=dev --no-audit --no-fund --ignore-scripts
       npm run typecheck
       DELTA_CRDT_WASM_PATH="${STABLE_WASM}" DELTA_CRDT_WASM_FULL_PATH="${STABLE_WASM_FULL}" npm test
       DELTA_CRDT_WASM_PATH="${MSRV_WASM}" DELTA_CRDT_WASM_FULL_PATH="${MSRV_WASM_FULL}" npm test
     )
   fi
+fi
+
+if [ "${RUN_BENCH}" = "1" ]; then
+  echo "==> [verify] opt-in scaling & adversarial benchmarks (DELTA_CRDT_RUN_BENCH=1)"
+  "${TARGET_DIR}/release/delta-crdt-sim" bench-report --samples 200 --scaling
+  "${TARGET_DIR}/release/delta-crdt-sim" adversarial-report
 fi
 
 echo "==> verify.sh: ALL CHECKS PASSED"

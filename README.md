@@ -1,223 +1,212 @@
 # `delta-crdt-prop`
 
-Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, and `Fugue` maximal-non-interleaving sequence/text) with a `#![no_std]` + `alloc` safe Rust core (`crates/delta-crdt` and `crates/delta-crdt-sim` enforce `#![forbid(unsafe_code)]`, MSRV `1.85.0`), compiled to both native Rust and a `< 60 KiB` raw WebAssembly module (`53,544` B ≈ `52.3 KiB` raw / `24.2 KiB` gzipped on stable; `56,312` B ≈ `55.0 KiB` on MSRV; `unsafe` is confined to `crates/delta-crdt-wasm`'s `wasm32` allocator and C-ABI boundary) with a zero-runtime-dependency TypeScript SDK, a deterministic 8-peer 500,000-operation network-chaos proof suite, and an adversarial CPU-cost suite (`O(n log n)` core merge, decode, rebuild, and GC algorithms — with amortized `O(log n)` order-maintenance list insertion and a heap-capped linear-scan WASM freelist; see [Security model](#security-model--resource-limits)).
+Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, `Fugue` maximal-non-interleaving sequence/text, and nested composable `DocMap` documents) with Merkle anti-entropy (`ContextMerkle` + `SyncSession`) and offline persistence (`Snapshot` + `DeltaLog`). The `#![no_std]` + `alloc` Rust core (`crates/delta-crdt` and `crates/delta-crdt-sim` enforce `#![forbid(unsafe_code)]`, MSRV `1.85.0`) compiles to native Rust and split WebAssembly artifacts: a compact default `< 60 KiB` raw `.wasm` (`57,772` B ≈ `56.42 KiB` raw / `27.19 KiB` gzipped on stable; `60,457` B ≈ `59.04 KiB` on MSRV) plus a `--features full` `.wasm` (`91,763` B ≈ `89.61 KiB` on stable; `94,599` B ≈ `92.38 KiB` on MSRV) carrying bucket-scoped sync slices, `DocMap`, and storage codecs (`unsafe` is confined to `crates/delta-crdt-wasm`'s `wasm32` allocator and C-ABI boundary). Paired with a zero-runtime-dependency TypeScript SDK (`v0.2.0`), deterministic 8-peer chaos and Byzantine convergence proofs, a non-vacuous 14-tag wire/lattice fuzzer, and an `O(n log n)` scaling & adversarial CPU-cost suite.
+
+![delta-crdt-prop v0.2.0 layered architecture](assets/architecture-v02.svg)
 
 ## Why Delta-State Causal CRDTs
 
-Full-document CRDT frameworks carry large dependency graphs and multi-hundred-kilobyte WASM bundles when an application only needs embeddable replicated data structures. Lightweight hand-rolled CRDTs, meanwhile, commonly break under real networks in four ways:
+Full-document CRDT frameworks carry large dependency graphs and multi-hundred-kilobyte WASM bundles when an application only needs embeddable replicated data structures. Lightweight hand-rolled CRDTs, meanwhile, commonly break under real networks in five ways:
 
-1. **Full-state sync overhead:** Naive state-based CRDTs transmit the entire replica on every sync ($O(|S|)$ instead of $O(|\delta|)$).
+1. **Full-state sync overhead:** Naive state-based CRDTs transmit the entire replica on every sync ($O(|S|)$ instead of $O(|\delta|)$), and flat digest exchange grows linearly with replica count even when two peers are already synchronized.
 2. **Out-of-order corruption:** Plain contiguous Version Vectors (`Map<ReplicaId, u64>`) lose or corrupt updates when deltas arrive out of order across lossy links.
 3. **Concurrent sequence interleaving:** Classic sequence CRDTs (WOOT, LSEQ, Logoot, and backward-typing in RGA) interleave characters when peers concurrently type multi-character bursts at the same cursor.
 4. **Unbounded tombstones:** Naive maps and text CRDTs accumulate permanent deletion metadata over long-lived workloads.
+5. **Fragile offline persistence:** Unverified snapshots or logs silently corrupt state on torn writes or bit flips.
 
-`delta-crdt-prop` addresses all four with zero external Rust crates and zero runtime JavaScript dependencies:
-
-```text
-                ┌───────────────────────────────────────────────────────┐
-                │          crates/delta-crdt (#![no_std] + alloc)       │
-                │              #![forbid(unsafe_code)], 0 deps          │
-                ├───────────────────────────────────────────────────────┤
-                │  Interval-Set DVV CausalContext  ·  Bounded DeltaBuf  │
-                │  Bounded Canonical LEB128 Binary Wire Codec (DCRD v1) │
-                ├───────────────┬──────────────┬────────────┬───────────┤
-                │   AW-ORSet    │ MV-Register  │  LWW-Map   │   Fugue   │
-                │  0 tombstones │ 0 tombstones │ 0 tombst.  │ FugueMax  │
-                │  CausalDigest │ CausalDigest │ CausalDig. │ +2-Rnd GC │
-                └───────┬───────┴──────┬───────┴─────┬──────┴─────┬─────┘
-                        │              │             │            │
-          ┌─────────────▼──────────────▼─────────────▼────────────▼─────────────┐
-          │   crates/delta-crdt-wasm (no_std cdylib, 53,544 B raw .wasm)            │
-          │   Owned I/O · Generational handles · Heap budget · 64 MiB freelist  │
-          └─────────────────────────────┬───────────────────────────────────────┘
-                                        ▼
-          ┌─────────────────────────────────────────────────────────────────────┐
-          │   ts/ (TypeScript SDK, 0 runtime deps, strict + erasableSyntaxOnly) │
-          └─────────────────────────────────────────────────────────────────────┘
-```
+`delta-crdt-prop` v0.2.0 addresses all five with zero external Rust crates and zero runtime JavaScript dependencies.
 
 ## Workspace Structure
 
 - **`crates/delta-crdt`** — `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero-dependency core crate implementing:
-  - `CausalContext`: flat sorted interval-set Dotted Version Vector (`(ReplicaId, lo, hi)`) with O(|intervals|) union/intersection/difference, automatic out-of-order interval coalescing, and checked `u64::MAX` overflow protection (`ContextError::SequenceOverflow`).
+  - `CausalContext`: flat sorted interval-set Dotted Version Vector (`(ReplicaId, lo, hi)`) with $O(|\text{intervals}|)$ union/intersection/difference, automatic out-of-order coalescing, replica-bucket filtering (`filter_buckets` / `exclude_buckets` / `all_replicas_in_buckets`), and checked `u64::MAX` overflow protection (`ContextError::SequenceOverflow`).
   - `DeltaBuffer<T>`: bounded anti-entropy outgoing delta buffer that coalesces oldest entries when full to cap memory under prolonged partitions.
-  - `AwOrSet<T>`: Add-Wins Observed-Remove Set with dot compaction on re-insert and zero tombstones.
-  - `MvRegister<T>`: Multi-Value Register preserving concurrent siblings until causally overwritten, zero tombstones.
-  - `LwwMap<K, V>`: causal `DotMap<K, DotFun<LwwValue<V>>>` combining Causal-Overwrite, deterministic LWW tie-breaking `(timestamp, replica, seq, value)` for concurrent writes, associative Observed-Remove deletes, and zero tombstones.
-  - `Fugue<T>` + `StabilityTracker`: `FugueMax` maximal-non-interleaving sequence/text CRDT (Weidner & Kleppmann, 2023) with linear Kahn combined-DAG causal readiness (handling out-of-order orphans, delete-before-insert deltas, and adversarial post-join cycles without panics), tombstone-avoiding `insert`, atomic bulk `insert_slice`, and decentralized 2-round causal-stability GC (`compact_tombstones`) that prunes leaves, collapses zero-sibling degree-1 chains, clears dead `right_origin` anchors, and prunes `cleared_ro` entries to keep metadata strictly $O(\text{live\_len})$ (`0` nodes when drained empty).
-    - Full rebuilds place nodes into an order-maintenance list (Bender et al. range relabeling) through per-sibling-group AA-trees, so ordering costs `O(n log n)` regardless of tree depth, sibling fan-out or `right_origin` layout.
-    - A remote single insert whose `(parent, side)` slot is empty is spliced into the visible order without any rebuild; local inserts and deletes never rebuild.
-    - GC is one worklist pass with live reference counts (`O(n log n)`), not one rescan per pruned leaf.
-    - `delta_since` re-sends re-parented nodes the peer has not yet seen re-parented, so a replica holding an orphan (for example after premature GC) is repaired by ordinary anti-entropy.
-  - `CausalDigest` / `FugueDigest`: exact peer-digest anti-entropy (`delta_since`) transmitting deletions of already-observed dots without full-state shipping (`FugueDigest` also carries `orphans`, the nodes stranded by premature GC, so peers can re-send them).
-  - `WireEncode` / `WireDecode`: canonical `DCRD` v1 unsigned LEB128 binary codec enforcing pre-allocation bounds (`MAX_WIRE_BYTES = 16 MiB`, `MAX_COLLECTION_LEN = 1,000,000`, `MAX_STRING_BYTES = 1 MiB`), minimal varints, UTF-8 validity, and full causal/dot-store invariants.
-- **`crates/delta-crdt-wasm`** — `#![no_std]` `cdylib` (`wasm32-unknown-unknown`) with a `64 MiB`-capped coalescing freelist allocator, Rust-owned input/result staging buffers (no raw JS-driven `dealloc`), generational handle slab (`MAX_HANDLES = 4096`, 19-bit generations; exhausted slots are retired, never reused), a `1 MiB` input cap plus a heap-headroom check before every state-touching call, and a poisoned-instance guard (see [Security model](#security-model--resource-limits)).
-- **`ts/`** — Strict TypeScript SDK (`dependencies: {}`) wrapping `delta_crdt_wasm.opt.wasm` for Node.js and browsers.
-- **`crates/delta-crdt-sim`** — Zero-dependency deterministic multi-peer network-chaos simulator, FIPS 180-4 SHA-256 state digester, semilattice + adversarial wire fuzzer, and CPU benchmark runner.
+  - `hash::Sha256`: zero-dependency `#![no_std]` FIPS 180-4 SHA-256 streaming hasher.
+  - `AwOrSet<T>` (`0x02`), `MvRegister<T>` (`0x03`), `LwwMap<K, V>` (`0x04`): zero-tombstone causal CRDTs with bounded chunked anti-entropy (`delta_since_bounded`) and exact `CausalDigest` (`0x06`) deletion soundness.
+  - `Fugue<T>` (`0x05`) + `StabilityTracker`: `FugueMax` maximal-non-interleaving sequence/text CRDT (Weidner & Kleppmann, 2023) with linear Kahn combined-DAG causal readiness, `O(n log n)` order-maintenance list rebuilds, `O(n log n)` `clear()`, atomic bulk `insert_slice`, decentralized 2-round causal-stability GC (`compact_tombstones`), and `FugueDigest.orphans` (`0x07`) repair for premature GC.
+  - `DocMap` (`0x0A`), `DocDigest` (`0x0B`), `DocStabilityReport` (`0x0C`), `DocStabilityTracker`: nested composable document container combining LWW scalars, add-wins sets, `Fugue<char>` text fields, and recursive maps under bounded canonical NUL-escaped UTF-8 paths (`MAX_DOC_DEPTH = 16`, `MAX_DOC_PATH_BYTES = 4096`, `MAX_DOC_SET_ELEM_BYTES = 65_536`, `MAX_DOC_VALUE_BYTES = 768 KiB`). Range-indexed `BTreeMap` conflict retirement on native delivers `O(depth · log n + m log n)` causal overwrite (including non-map ancestor prefixes), concurrent multi-kind conflict preservation, observed-remove subtrees, and 2-round per-document GC with junk-path anti-starvation.
+  - `ContextMerkle`, `MerkleCache`, `SyncFrame` (`0x09`), `SyncSession`: injective replica-bucket Merkle trees (`depth ∈ 1..=8`, `SplitMix64` routing), `state_version`-keyed caching, 1-RTT `Hello` (44 B) → `InSync` (40 B) fast path, 4-ary `Probe` descent (> 90% negotiation wire reduction at 1,024 replicas), multi-frame `DigestSlice` / `PullSlice` streaming, and `Ack`-slice chunk continuation with fail-closed root verification.
+  - `Snapshot` (`0x0D`) & `DeltaLog` (`0x0E`): deterministic header-bound SHA-256 checkpoints (`51 B` header + payload) and self-verifying append-only SHA-256 hash-chained logs (`55 B` header + `21 B` frame headers with `frame_hdr_check` + `32 B` chain hashes), supporting `O(1)` incremental frame appends (`encode_next_frame`), atomic decode-all-before-join `replay_into`, strict and prefix-tolerant torn-tail decoding, explicit `decode_salvage`, arbitrary-length bounded `decode_segment` replay, and out-of-band external anchor verification (`Snapshot::verify_digest`, `DeltaLog::verify_against`).
+  - `WireEncode` / `WireDecode`: backward-compatible `DCRD` v1 canonical LEB128 binary codec across tags `0x01..=0x0E` (`#[non_exhaustive]` `WireTag` and error enums; `MAX_WIRE_BYTES = 16 MiB`, `MAX_COLLECTION_LEN = 1,000,000`, `MAX_STRING_BYTES = 1 MiB`).
+- **`crates/delta-crdt-wasm`** — `#![no_std]` `cdylib` (`wasm32-unknown-unknown`) split into two feature-gated artifacts sharing the exact same 5-export C-ABI, `64 MiB`-capped coalescing freelist allocator, Rust-owned I/O buffers, generational handles (`MAX_HANDLES = 4096`), and fail-closed heap-budget guards:
+  - **Compact (default, `< 60 KiB`):** all v0.1 CRDT ops + budget-exempt `OP_CAPABILITIES` + full level-order `OP_MERKLE_DIGEST`; disabled feature opcodes fail closed with `UnsupportedFeature (-11)`.
+  - **Full (`--features full` = `sync-slice,doc,storage`):** adds bucket-scoped `OP_DIGEST_BUCKETS` / `OP_DELTA_SINCE_BUCKETS`, `DocMap` + `DocStabilityTracker`, single-buffer in-place `OP_SNAPSHOT_ENCODE` / `OP_SNAPSHOT_RESTORE`, `O(1)` `OP_DELTALOG_INIT` / `OP_DELTALOG_APPEND`, and `OP_DELTALOG_REPLAY` / `OP_DELTALOG_REPLAY_SEGMENT`.
+- **`ts/`** — Strict TypeScript SDK v0.2.0 (`dependencies: {}`, `erasableSyntaxOnly`) supporting both compact and full `.wasm` builds with automatic capability discovery, `DocMapHandle`, `DocStabilityTrackerHandle`, `SyncFrameCodec`, `syncHandles`, `DeltaLogAppender`, and transparent `> 1 MiB` segment log replay.
+- **`crates/delta-crdt-sim`** — Zero-dependency deterministic 8-peer chaos & Byzantine proof engine, non-vacuous 14-tag wire/lattice fuzzer, `O(n log n)` scaling & microbenchmark runner, adversarial CPU-cost suite, and canonical wire-vector emitter.
 
 ## Quickstart (Rust)
 
 ```rust
-use delta_crdt::{AwOrSet, DeltaCrdt, Fugue, JoinSemilattice, WireDecode, WireEncode};
+use delta_crdt::{
+    DeltaLog, DocMap, JoinSemilattice, Snapshot, StorageLimits, SyncConfig, sync_bidirectional,
+};
 
-// 1. Add-Wins OR-Set with exact digest-based delta sync (zero tombstones)
-let mut a = AwOrSet::<String>::new();
-let mut b = AwOrSet::<String>::new();
+let mut a = DocMap::new();
+let mut b = DocMap::new();
 
-let d1 = a.insert(1, "local-first".to_string()).unwrap();
-let wire = d1.encode_to_vec().unwrap();
-b.join(&AwOrSet::<String>::decode_from_slice(&wire).unwrap());
+let _ = a.put_lww(1, &["meta", "title"], b"v0.2".to_vec(), 10).unwrap();
+let _ = a.set_insert(1, &["tags"], "local-first").unwrap();
+let _ = a.text_insert(1, &["body"], 0, 'A').unwrap();
+let _ = b.text_insert(2, &["body"], 0, 'B').unwrap();
 
-// Delete on A, then sync to B using only B's compact CausalDigest:
-let _ = a.remove("local-first");
-let sync_delta = a.delta_since(&b.digest());
-b.join(&sync_delta);
+// Merkle 4-ary Probe anti-entropy syncs A <-> B over canonical SyncFrame (0x09) bytes:
+let _ = sync_bidirectional(&mut a, &mut b, &SyncConfig::default()).unwrap();
 assert_eq!(a, b);
-assert!(b.is_empty());
 
-// 2. Fugue maximal-non-interleaving concurrent backward typing
-let mut f1 = Fugue::<char>::new();
-let mut f2 = Fugue::<char>::new();
-for ch in "hello".chars().rev() {
-    let _ = f1.insert(1, 0, ch).unwrap();
-}
-for ch in "world".chars().rev() {
-    let _ = f2.insert(2, 0, ch).unwrap();
-}
-let merged = f1.merged(&f2);
-assert!(merged.to_text() == "helloworld" || merged.to_text() == "worldhello");
+// Header-bound Snapshot (0x0D) + hash-chained DeltaLog (0x0E) with external anchor:
+let snap = Snapshot::capture(1, &a).unwrap();
+let mut log = DeltaLog::from_snapshot(&snap);
+let d_next = a.put_lww(1, &["meta", "rev"], b"2".to_vec(), 20).unwrap();
+let _ = log.append_delta(&d_next, &StorageLimits::default()).unwrap();
+let anchor = log.head(); // Store (seq, chain_hash) out-of-band for tamper evidence.
+
+let restored_log =
+    DeltaLog::decode_with_limits(&log.encode_to_vec().unwrap(), &StorageLimits::default()).unwrap();
+restored_log.verify_against(anchor).unwrap();
 ```
 
 ## Quickstart (TypeScript / WebAssembly)
 
 ```ts
 import { readFile } from "node:fs/promises";
-import { DeltaCrdtRuntime } from "./ts/dist/src/index.js";
+import {
+  DeltaCrdtRuntime,
+  DeltaLogAppender,
+  inspectSnapshotHeader,
+  syncHandles,
+} from "delta-crdt-prop";
 
 const wasmBytes = await readFile(
-  "target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm",
+  "target/wasm32-unknown-unknown/wasm-release/delta_crdt_wasm_full.opt.wasm",
 );
 const rt = await DeltaCrdtRuntime.instantiate(wasmBytes);
 
-const p1 = rt.createFugueText();
-const p2 = rt.createFugueText();
+const d1 = rt.createDocMap();
+const d2 = rt.createDocMap();
 try {
-  const d1 = p1.insertText(1n, 0, "hello");
-  const d2 = p2.insertText(2n, 0, "world");
-  p1.applyDelta(d2);
-  p2.applyDelta(d1);
-  // 100% bit-identical convergence with zero character interleaving:
-  console.log(p1.toText(), p2.toText());
+  d1.putLww(1n, ["meta", "title"], "v0.2", 10n);
+  d1.textInsert(1n, ["body"], 0, "hello");
+  syncHandles(d1, d2, { depth: 4, maxChunkBytes: 4096 });
+
+  const snap = d1.snapshot(1n);
+  const { digest } = inspectSnapshotHeader(snap);
+  const appender = DeltaLogAppender.fromSnapshot(rt, snap);
+  appender.append(d1.textInsert(1n, ["body"], 5, " world"));
+
+  // Restores snapshot + replays logs of arbitrary size (> 1 MiB via segment replay):
+  d2.restoreSnapshot(snap, digest);
+  d2.replayDeltaLog(appender.toBytes(), { expectedHead: appender.head });
 } finally {
-  p1.free();
-  p2.free();
+  d1.free();
+  d2.free();
 }
 ```
 
 ## Security Model & Resource Limits
 
-- **Untrusted input is bounded in time.** Every decode, join, digest, rebuild and GC algorithm is `O(n log n)` in the message or state size (worst case, except the order-maintenance list, whose `O(log n)` insertion is amortized) (per remote message, the incremental paths add at most a linear scan or memmove). The adversarial report below replays single valid messages that used to cost seconds to minutes. One accepted residual: the WASM freelist allocator scans its free blocks on each allocation and free, which is bounded by the 1 MiB input cap and 64 MiB heap rather than by an `O(log n)` structure.
-- **Stability reports must be authenticated.** Tombstone GC is only safe if every member's report is genuine. `StabilityTracker::observe_from(sender, &report)` (TS: `tracker.observe(sender, wire)`) accepts a report only when its embedded replica ID equals the `sender` your transport authenticated, so a peer cannot fill in other peers' rows. Membership is closed: drop operations from replicas outside the tracker before joining them; as a backstop, nothing is considered stable while the local state holds dots from a non-member. A member lying about its *own* row can still cause premature GC; the replica that pruned too early then lists the stranded children in its `FugueDigest.orphans`, and any peer still holding a resolvable copy re-sends it through ordinary anti-entropy (`delta_since`).
-- **WASM memory is budgeted.** Deltas and values above `1 MiB` (digests and stability reports: `8 MiB`) are refused with `ResourceLimit (-10)`, as is a text insert whose input could expand past the heap (`384 ×` its UTF-8 bytes), as is any merge (apply, unbounded `deltaSince`) when `3 × heap_in_use + 48 × input_bytes` would exceed the `64 MiB` heap, and any local insert when `4 × heap_in_use + 48 × input_bytes` would. Local growth therefore stops at about 16 MiB of live state (roughly 200k characters of text), a level a fresh peer can still receive. Reads, exports, deletions and bounded sync (`deltaSinceChunk`) only need `1.5 × heap_in_use`, so a document that hit the limit can still be read, encoded, synced out in chunks, edited down and freed (decode-and-join peaks measured at up to ~30× the wire size; 48× leaves margin for minimal-size entries). Larger syncs must be split: `deltaSinceChunk(peerDigest, maxBytes)` (Rust: `delta_since_bounded` with a weight function) returns a delta of at most about `maxBytes` (clamped to 960 KiB, always at least one item) plus a `complete` flag, and is budgeted by its chunk size. Local inserts / puts accept at most 960 KiB of input so every single-value delta fits a peer's cap; a large `insertText` paste should be sent with `deltaSinceChunk` rather than as its own delta. Likewise, an edit that retires very many concurrent dots (re-inserting, overwriting or removing an element that accumulated hundreds of thousands of concurrent writes) returns a delta whose context can exceed `MAX_INPUT_BYTES`; check `delta.byteLength` and ship such a change with `deltaSinceChunk`, which splits removal facts across chunks.
-- **Convergence assumes library-produced dots.** Replicas converge for any delivery order, duplication, loss, and GC timing of states produced by this library's operations. A peer that fabricates a second, different structure for an already existing dot can make replicas diverge; accept each dot only from its authenticated author.
-- **Wire compatibility.** `FugueDigest` carries an optional trailing `orphans` context, written only after premature GC stranded nodes; builds without that field reject such digests (and only those).
-- **A trap is fatal for the instance.** If the module ever traps anyway, its memory may hold a half-applied update; every later call returns `InstancePoisoned (-3)`, and the TS SDK throws `DeltaCrdtInstanceDeadError` (`runtime.isDead === true`). Re-instantiate and resync from peers.
-- **Strings are validated.** The TS SDK rejects lone UTF-16 surrogates instead of letting `TextEncoder` map them to U+FFFD (which made distinct keys collide); `insertText` is one atomic call.
+- **Untrusted input is bounded in time.** Every decode, join, digest, rebuild, `ContextMerkle` build (`O(intervals + 2^depth)`), `DocMap` conflict retirement (`O(depth · log n + m log n)` on native), `Fugue::clear`, tombstone GC, and `DeltaLog` verification runs in `O(n log n)` worst case (with amortized `O(log n)` order-maintenance list insertion). One accepted residual: the WASM freelist allocator scans its free blocks on each allocation and free, bounded by the `1 MiB` input cap and `64 MiB` heap.
+- **Storage trust model.** Unkeyed SHA-256 digests in `Snapshot` (`0x0D`) and `DeltaLog` (`0x0E`) provide **integrity against accidental corruption; tamper-evidence only relative to an externally stored anchor.** Every bit of the 51-byte snapshot header, 55-byte log header, 21-byte frame headers (`frame_hdr_check`), and frame bodies is covered by SHA-256 so accidental corruption and corrupted length fields fail closed even in prefix-tolerant torn-tail recovery mode. Without an externally stored anchor (`Snapshot::digest()` / `DeltaLog::head()` checked via `verify_digest` / `verify_against`), an attacker with write access to storage can truncate a log at a frame boundary or replace the entire file with a freshly hashed valid log.
+- **Explicit Byzantine threat model (no general BFT claim).** `delta-crdt-prop` makes **no** general Byzantine-fault-tolerance claim.
+  - **In scope (defended and tested in `byzantine-proof`):** malformed/invalid/depth-bomb wire inputs across all 14 wire tags; forged stability reports (`report.replica != sender`); absent-path junk reports targeting `DocStabilityTracker`; self-lying stability reports from a member causing premature GC (repaired via `FugueDigest.orphans` + `SyncSession`); post-join `Fugue` `right_origin` cycles; spoofed/out-of-bucket `SyncFrame` packets; corrupted, anchor-mismatched, or torn-tail `Snapshot`/`DeltaLog` storage files.
+  - **Explicitly out of scope for convergence:** **author payload self-equivocation** (a malicious replica authoring two different payloads for the same `(replica, seq)` dot and sending them to different honest peers). Digest- and Merkle-based anti-entropy cannot detect payload self-equivocation because both peers hold the same dot in their contexts. Accept each dot only from its authenticated author; same-dot collisions still preserve join-semilattice commutativity/associativity/idempotence with zero panics.
+- **`Hello` CPU amplification & caching.** A responder should bind one `MerkleCache` per CRDT instance (keyed on `(state_version, depth)`) so repeated `Hello` probes against unchanged state execute in `O(1)` without rebuilding the Merkle tree, and enforce per-peer `Hello` rate limits (`SyncConfig::max_hellos_per_session`).
+- **Native vs. WASM storage & input caps.** Native `StorageLimits::default()` caps snapshots and logs at `16 MiB` (`MAX_WIRE_BYTES`) and individual records at `1 MiB`. WASM caps single-call inputs (`applyDelta`, `restoreSnapshot`, `replayDeltaLog` single-call, local values) at `1 MiB` (`MAX_INPUT_BYTES`) and digests/reports at `8 MiB` (`MAX_DIGEST_BYTES`). In TypeScript, `DeltaLogAppender` appends frames in `O(1)` time without re-hashing prior records, and `replayDeltaLog` automatically replays logs exceeding `1 MiB` in bounded frame-aligned segments via `OP_DELTALOG_REPLAY_SEGMENT`. For WASM states exceeding `1 MiB`, checkpoint as a genesis-anchored `DeltaLog` of `deltaSinceChunk` deltas rather than a single `Snapshot`.
+- **WASM heap budgeting & fatal traps.** Every state-touching WASM op checks heap headroom before executing (local growth `4×`, merges/unbounded sync `3×`, reads/in-place snapshot/bounded sync `1.5×`; `OP_CAPABILITIES` is exempt), returning `ResourceLimit (-10)` instead of trapping. If a trap ever occurs, the instance is permanently poisoned (`InstancePoisoned (-3)` / `DeltaCrdtInstanceDeadError` with `runtime.isDead === true`) and must be re-instantiated.
+- **Strings & paths are validated.** The TS SDK rejects lone UTF-16 surrogates on all keys, values, text, and `DocMap` path segments. Single-entry `DocMap` mutations satisfy `MAX_DOC_KEY_BYTES + MAX_DOC_VALUE_BYTES < 1 MiB`; overwriting a large observed subtree may emit a retirement delta above `1 MiB`, which travels cleanly via `deltaSinceChunk` / `SyncSession`.
 
 ## Measured Verification & Benchmarks
 
-Measurements below are **CPU-only** on one Linux `x86_64` host (AMD Ryzen 7 9700X, Rust `1.100.1` `--release` and MSRV `1.85.0`, Node.js `v24.8.0`; **GPU: not measured**). The 8-peer chaos proof (§2) and CPU microbenchmarks (§5) were recorded under quiet host load (1-min load average `1.93`) at commit `8f64a2fe1890e40b408354ed8b9127491e109d22`; the property fuzzer (§3) and single-message adversarial suite (§4), along with the `< 60 KiB` WebAssembly size table (§1), retain figures from the earlier busy-host run (1-min load `19.6`–`19.8`, noted per block) at commit `b23b4e20686af9783750dd42536402694c7eeee3` (`b23b4e20686a..8f64a2fe1890` modifies `README.md` only, so product source is identical; lower wall times in §§2 and 5 reflect reduced host contention, not an algorithm change). Convergence digests, packet counts, and wire sizes are deterministic.
+All measurements below are **CPU-only** on one Linux `x86_64` host (`AMD Ryzen 7 9700X 8-Core Processor`, Rust `1.100.1` `--release` and MSRV `1.85.0`, Node.js `v24.8.0`; **GPU: not measured**; recorded under host 1-min load `31.2`–`38.3`). Convergence SHA-256 digests, packet/fault counts, and binary sizes are 100% deterministic.
 
-### 1. WebAssembly Binary Size (`< 60 KiB` Raw Gate)
+### 1. Split WebAssembly Binary Sizes
 
-| Toolchain | Raw `.wasm` (`wasm-opt -Oz`) | Gzipped (`gzip -9`) | Gate (`< 61,440 B` = 60 KiB) |
-|---|---:|---:|---|
-| Rust `1.100.1` (`stable`) | **`53,544` B** (`52.29 KiB`) | `24,783` B (`24.20 KiB`) | PASS (`7,896` B headroom) |
-| Rust `1.85.0` (MSRV) | **`56,312` B** (`54.99 KiB`) | `25,871` B (`25.26 KiB`) | PASS (`5,128` B headroom) |
+| Artifact | Toolchain | Raw `.wasm` (`wasm-opt -Oz`) | Gzipped (`gzip -9`) | Gate |
+|---|---|---:|---:|---|
+| Compact (`delta_crdt_wasm.opt.wasm`) | Rust `1.100.1` (`stable`) | **`57,772` B** (`56.42 KiB`) | `27,842` B (`27.19 KiB`) | PASS (`< 61,440 B`, `3,668 B` left) |
+| Compact (`delta_crdt_wasm.msrv.opt.wasm`) | Rust `1.85.0` (MSRV) | **`60,457` B** (`59.04 KiB`) | `28,676` B (`28.00 KiB`) | PASS (`< 61,440 B`, `983 B` left) |
+| Full (`delta_crdt_wasm_full.opt.wasm`) | Rust `1.100.1` (`stable`) | **`91,763` B** (`89.61 KiB`) | `42,640` B (`41.64 KiB`) | PASS (`<= 92,160 B`, `397 B` left) |
+| Full (`delta_crdt_wasm_full.msrv.opt.wasm`) | Rust `1.85.0` (MSRV) | **`94,599` B** (`92.38 KiB`) | `43,606` B (`42.58 KiB`) | PASS (`<= 98,304 B`, `3,705 B` left) |
 
-The worst-case-bounded algorithms (order-maintenance rebuild, worklist GC, memoized pruned-parent resolution, incremental placement, bounded sync, resource budgeting) cost about 20 KiB over the earlier 35 KiB build.
+### 2. `O(n log n)` Scaling Throughput (`N ∈ {1k, 10k, 50k}`)
 
-### 2. Deterministic 8-Peer 500,000-Op Network-Chaos Proof
+![delta-crdt-prop v0.2.0 scaling throughput](assets/scaling-throughput-v02.svg)
 
-Command: `./target/release/delta-crdt-sim chaos-proof --peers 8 --ops 500000 --seed 202612230030` (seed `0x2f2ca1478e`, 1-min load `1.93`, elapsed `1.624 s`, `307,926 ops/s`, `all_converged: true`):
+Command: `./target/release/delta-crdt-sim bench-report --samples 1000 --scaling` (CPU-only; GPU: not measured):
 
-- **Chaos injected:** `567,662` canonical wire packets sent (`39,287,468 B` / `39.3 MB` decimal total), `268,051` delivered, `334,696` dropped (rotating 2-way, 3-way, and asymmetric-ring partitions across `200` epochs + `20%` probabilistic loss), `35,085` duplicated (`15%`), `223,571` out-of-order delayed (`0..=24` ticks), `335` decentralized `delta_since` rounds, `2,696` `compact_tombstones` GC runs. Stability reports are accepted only from their own sender (`observe_from`).
-- **Post-heal convergence:** `100%` bit-identical across all 8 peers and all 4 CRDTs (`converged=true` each, `all_converged: true`; `PartialEq`, canonical wire bytes, and FIPS 180-4 SHA-256 digest); the digests are identical to the pre-hardening build:
+| Operation | `N = 1,000` | `N = 10,000` (`10×` per-item ratio) | `N = 50,000` (`5×` per-item ratio) |
+|---|---:|---:|---:|
+| `DocMap put_lww + decode` | `0.506 ms` (`1,975,114/s`) | `4.852 ms` (`2,061,075/s`, `0.96×`) | `30.093 ms` (`1,661,506/s`, `1.24×`) |
+| `Fugue insert_slice + decode` | `0.278 ms` (`3,596,760/s`) | `2.873 ms` (`3,480,608/s`, `1.03×`) | `25.411 ms` (`1,967,616/s`, `1.77×`) |
+| `ContextMerkle build (d=6)` | `0.181 ms` (`5,531,188/s`) | `0.946 ms` (`10,571,104/s`, `0.52×`) | `4.351 ms` (`11,490,911/s`, `0.92×`) |
+| `DeltaLog encode + verify` | `2.646 ms` (`377,972/s`) | `27.909 ms` (`358,306/s`, `1.05×`) | `117.291 ms` (`426,291/s`, `0.84×`) |
 
-| CRDT | Ops | Final Live | Peak Tombstones | Final Tombstones | Max Context Intervals | Converged Wire Size | Converged SHA-256 (prefix) |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `AW-ORSet` | 125,000 | 48 | 0 | **0** | 8 | 366 B | `92a837647a03754d` |
-| `MV-Register` | 125,000 | 4 | 0 | **0** | 8 | 72 B | `dac3cb82bca31c2c` |
-| `LWW-Map` | 125,000 | 53 | 0 | **0** | 8 | 936 B | `457979c2aa6bd0a6` |
-| `Fugue` | 125,000 | 125 | 1,191 | **65** (`0.52× live`) | 8 | 3,540 B | `f78d447b59cc23d3` |
-| `Fugue` (post-drain GC) | — | 0 | — | **0** (`0` nodes) | 8 | — | `100%` reclaimed |
+### 3. Deterministic 8-Peer Byzantine & Chaos Proofs
 
-### 3. Adversarial Property & Wire Parser Fuzzing
-
-Command: `./target/release/delta-crdt-sim lattice-fuzz --trials 250 --wire-cases 15000 --seed 202612230031` (`0.017 s`, 1-min load `19.8`):
-
-- **Semilattice laws:** `250` randomized 3-way trials across `CausalContext`, `AW-ORSet`, `MV-Register`, `LWW-Map`, and `Fugue` (commutativity, associativity, idempotence, bottom identity, $\delta \sqsubseteq S$, and wire-roundtripped `delta_since` equivalence including asymmetric GC and out-of-order deletes) — `100%` PASS.
-- **Wire parser fuzzing:** `15,000` adversarial inputs across all 8 wire tags — `14,790` clean `Err(WireError)`, `210` structurally valid mutations `100%` canonical roundtrip verified, **`0` panics**.
-- **Chunked sync:** bounded `delta_since` chunks of 1–7 items (and byte-bounded chunks over fragmented contexts) converge to exactly the unbounded result.
-- **Order differential test:** `3,000` random `Fugue` structures (orphans, unknown `right_origin`s, cycles, crowded sibling groups) produce exactly the visible order of the original depth-walking `FugueMax` comparator; random 3-peer editing with reordered/duplicated delivery and GC keeps the incremental order identical to a full rebuild after every join.
+- **8-Peer 500,000-Op Chaos Proof:** `delta-crdt-sim chaos-proof --peers 8 --ops 500000 --seed 202612230030` (`1.971 s`, `253,617 ops/s`, `all_converged: true`, `fugue_drain_to_empty: tombstones=0 nodes=0`, deterministic digests identical to v0.1).
+- **8-Peer 200,000-Op Byzantine & Partition-Heal Proof:** `delta-crdt-sim byzantine-proof --peers 8 --byzantine 2 --ops 200000 --seed 202612300020` (`2.349 s`, `85,127 ops/s`, `6` honest + `2` Byzantine peers, `honest_all_converged: true` verified via full canonical `encode_to_vec()` bytes + `PartialEq` across all 5 CRDTs):
+  - **Non-vacuous effect counters:** `686` malformed payloads rejected across all 14 tags, `98/98` forged stability reports rejected with unchanged honest tracker rows, `61/61` premature-GC stranded nodes repaired (`0` remaining stranded), `49` post-join `right_origin` cycle pairs joined cleanly, `147` spoofed `SyncFrame` packets rejected, `147` tampered crash-restart storage faults rejected (including external anchor mismatch and corrupted length fields in tolerant mode), `49` genuine torn-tail recoveries.
+  - **Post-drain GC:** `Fugue` `0` tombstones / `0` nodes; `DocMap` `0` tombstones / `0` text nodes.
+- **Non-Vacuous 14-Tag Wire & Property Fuzzer:** `delta-crdt-sim lattice-fuzz --trials 250 --wire-cases 20000 --seed 202612300021` (`0.089 s`): `250` 5-CRDT + `SyncSession` + `Snapshot`/`DeltaLog` property trials; `20,000` wire cases across all 14 tags (`0x01..=0x0E`) yielding `18,479` clean errors and `1,521` valid canonical roundtrips (`100%` verified, `tag_accepted[i] >= 72` and `tag_rejected[i] >= 1,146` for every tag, `0` panics). Passing `--wire-cases 0` fails closed with exit code `1`.
 
 ### 4. Adversarial CPU Cost (Single Valid Messages)
 
-Command: `./target/release/delta-crdt-sim adversarial-report` (1-min load `19.6`). "Before" figures were measured on the pre-hardening build on the same kind of host:
+Command: `./target/release/delta-crdt-sim adversarial-report` (CPU-only; GPU: not measured):
 
-| Scenario | Payload | Before | Now |
-|---|---:|---:|---:|
-| `AwOrSet` decode, 1M split replicas | 9.97 MB | 110.4 s | **120 ms** |
-| `AwOrSet` digest of that state | — | (same cost again) | **45 ms** |
-| `Fugue` decode, 300k-deep chain + 100k `right_origin` siblings | 5.35 MB | 26.6 s | **219 ms** |
-| `Fugue` decode, 100k mutually referencing `right_origin` pairs | 4.57 MB | quadratic | **142 ms** |
-| `Fugue` decode, 40k zigzag-sequence chain (WASM) | 487 KB | 41.8 s | **10 ms** native / < 0.3 s WASM |
-| Remote single-character delta, 80k-char doc | — | 4.8 ms | **0.014 ms** |
-| Local 100k-char paste into a 100k-char doc (`insert_slice`) | — | quadratic | **10 ms** |
-| Remote join of that paste | — | — | **85 ms** |
-| GC of a fully deleted 100k-char run | — | quadratic (613 s for 40k, debug) | **25 ms** |
-
-WASM: a 9.97 MB message is refused with `ResourceLimit` instead of trapping, and the instance stays usable; a document grown to the local limit reaches a fresh peer through `deltaSinceChunk`.
+| Scenario | Payload | Time |
+|---|---:|---:|
+| `AwOrSet` decode, 1M split replicas | 9.97 MB | **71.2 ms** |
+| `AwOrSet` digest of that state | — | **37.2 ms** |
+| `Fugue` decode, 300k chain + 100k `right_origin` siblings | 5.35 MB | **195.6 ms** |
+| `Fugue` decode, 100k mutually referencing `right_origin` pairs | 4.57 MB | **78.4 ms** |
+| `Fugue` decode, 40k zigzag-sequence chain | 487 KB | **6.4 ms** |
+| Remote single-character delta, 80k-char doc | — | **0.010 ms** |
+| Local 100k-char paste into 100k-char doc (`insert_slice`) | — | **5.9 ms** |
+| Remote join of that paste | — | **58.0 ms** |
+| GC of a fully deleted 100k-char run | — | **17.9 ms** |
+| `DocMap` decode, 100k nested keys | 2.77 MB | **10.5 ms** |
+| `ContextMerkle` build, 200k replicas (`depth = 8`) | — | **12.5 ms** |
+| `DeltaLog` decode + verify, 10k records | 690 KB | **11.2 ms** |
 
 ### 5. CPU Microbenchmarks & Delta Wire Compression
 
-Command: `./target/release/delta-crdt-sim bench-report --samples 1000` (CPU-only; GPU: not measured; 1-min load `1.93`; $n = 1{,}000$ timed samples per operation in `ns/op` — batch size $B = 32$ ops/sample for `AW-ORSet`/`LWW-Map` seeded at $N = 1{,}000$, $B = 64$ for `MV-Register`, $B = 4$ for `Fugue` insert seeded at $N = 500$, $B = 1$ for `Fugue` delta join seeded at $N = 500$):
+Command: `./target/release/delta-crdt-sim bench-report --samples 1000` (CPU-only; GPU: not measured; `ns/op`):
 
-| Operation (seeded state $N$) | p50 (ns/op) | p95 (ns/op) | p99 (ns/op) | mean (ns/op) |
+| Operation (seeded state `N`) | p50 (ns/op) | p95 (ns/op) | p99 (ns/op) | mean (ns/op) |
 |---|---:|---:|---:|---:|
-| `AW-ORSet` insert ($N = 1{,}000$) | 144.3 | 184.7 | 306.2 | 161.2 |
-| `AW-ORSet` delta join ($N = 1{,}000$) | 5,642.0 | 5,724.6 | 5,972.9 | 5,569.7 |
-| `MV-Register` write | 70.4 | 138.1 | 152.2 | 75.2 |
-| `MV-Register` delta join | 18.8 | 30.2 | 35.2 | 20.3 |
-| `LWW-Map` put ($N = 1{,}000$) | 148.1 | 216.3 | 273.6 | 166.0 |
-| `LWW-Map` delta join ($N = 1{,}000$) | 3,455.6 | 3,561.8 | 3,933.7 | 3,477.9 |
-| `Fugue` insert ($N = 500$) | 200.5 | 405.8 | 563.5 | 262.5 |
-| `Fugue` delta join ($N = 500$) | 151.0 | 211.0 | 762.0 | 176.7 |
+| `AW-ORSet` insert (`N = 1,000`) | 317.2 | 431.8 | 1,260.2 | 507.8 |
+| `AW-ORSet` delta join (`N = 1,000`) | 10,248.5 | 11,422.9 | 13,840.0 | 9,498.7 |
+| `MV-Register` write | 132.9 | 231.7 | 260.6 | 146.8 |
+| `MV-Register` delta join | 37.3 | 52.9 | 87.7 | 50.4 |
+| `LWW-Map` put (`N = 1,000`) | 245.4 | 302.4 | 338.8 | 266.4 |
+| `LWW-Map` delta join (`N = 1,000`) | 6,394.0 | 7,021.5 | 8,756.6 | 6,438.6 |
+| `Fugue` insert (`N = 500`) | 318.2 | 643.8 | 987.0 | 419.0 |
+| `Fugue` delta join (`N = 500`) | 240.0 | 511.0 | 1,312.0 | 305.2 |
+| `DocMap` `put_lww` (`N = 1,000`) | 781.5 | 950.5 | 1,055.8 | 807.5 |
+| `DocMap` delta join (`N = 1,000`) | 9,885.0 | 11,690.9 | 12,198.1 | 9,149.7 |
+| `ContextMerkle` build (`1k` replicas, `d = 4`) | 37,451.0 | 43,543.0 | 51,518.0 | 38,536.0 |
+| `Snapshot` capture + verify (`100` keys) | 17,283.0 | 17,424.0 | 19,527.0 | 17,367.7 |
+| `DeltaLog` `encode_next_frame` | 911.8 | 1,159.8 | 1,300.0 | 941.5 |
 
-`Fugue` delta join no longer rebuilds the document (previously ~24 µs p50 at `N = 500`).
-
-| CRDT | Live Items ($N$) | Single-Op Delta | Full State | Compression Ratio |
-|---|---:|---:|---:|---:|
-| `AW-ORSet` | 100 | 26 B | 1,412 B | **54.3×** |
-| `LWW-Map` | 100 | 36 B | 2,412 B | **67.0×** |
-| `Fugue` | 100 | 24 B | 913 B | **38.0×** |
-| `AW-ORSet` | 1,000 | 29 B | 14,887 B | **513.3×** |
-| `LWW-Map` | 1,000 | 40 B | 25,760 B | **644.0×** |
-| `Fugue` | 1,000 | 28 B | 10,760 B | **384.3×** |
-| `AW-ORSet` | 10,000 | 29 B | 149,887 B | **5,168.5×** |
-| `LWW-Map` | 10,000 | 40 B | 259,760 B | **6,494.0×** |
-| `Fugue` | 10,000 | 28 B | 109,760 B | **3,920.0×** |
+At `N = 10,000` live items, single-op delta compression ratios reach **5,168.5×** (`AW-ORSet`, 29 B vs 149,887 B), **6,494.0×** (`LWW-Map`, 40 B vs 259,760 B), **3,920.0×** (`Fugue`, 28 B vs 109,760 B), and **6,661.4×** (`DocMap`, 45 B vs 299,761 B).
 
 ## Local Verification & Security Scripts
 
 ```bash
-# Full local CI: rustfmt, MSRV 1.85.0 + stable clippy/tests/doctests/no_std,
-# < 60 KiB WASM build + optimization gate on both toolchains, and TypeScript SDK tests
+# Full local verification: bash -n, rustfmt, MSRV 1.85.0 + stable clippy/tests/doctests/no_std,
+# split compact (< 60 KiB) + full WASM build gates on both toolchains, and 44 TypeScript SDK tests
 ./scripts/verify.sh
 
-# Security & zero-dependency gate: gitleaks (git + working tree), cargo-audit,
-# npm audit --omit=dev --audit-level=high, and zero-dependency / hygiene checks
-./scripts/security.sh
+# Fully offline verification (zero network, RUSTUP_AUTO_INSTALL=0, cached hash-verified tools)
+DELTA_CRDT_OFFLINE=1 ./scripts/verify.sh
+
+# Opt-in scaling & adversarial benchmarks
+DELTA_CRDT_RUN_BENCH=1 DELTA_CRDT_OFFLINE=1 ./scripts/verify.sh
+
+# Security & zero-dependency gate (supports DELTA_CRDT_OFFLINE=1 and DELTA_CRDT_STRICT_TREE=1)
+DELTA_CRDT_OFFLINE=1 DELTA_CRDT_STRICT_TREE=1 ./scripts/security.sh
+
+# External CARGO_TARGET_DIR isolation test (absolute + relative)
+DELTA_CRDT_OFFLINE=1 ./scripts/test_verify_target_dir.sh
 ```
 
 ## License

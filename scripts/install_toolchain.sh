@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CACHE_ROOT="${DELTA_CRDT_TOOL_CACHE:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/delta-crdt-prop}"
-BIN_DIR="${CACHE_ROOT}/bin"
-mkdir -p "${BIN_DIR}"
+PRIMARY_CACHE="${DELTA_CRDT_TOOL_CACHE:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/delta-crdt-prop}"
+BIN_DIR="${PRIMARY_CACHE}/bin"
+OFFLINE="${DELTA_CRDT_OFFLINE:-0}"
 
 MODE="${1:-security}"
 
-# Tools are always the pinned, hash-verified copies in "${BIN_DIR}"; a binary
-# of the same name elsewhere on PATH is never trusted. Callers run them by
-# their absolute cache path.
+# Tools are always the pinned, hash-verified copies in the cache; an unverified
+# binary of the same name elsewhere on PATH is never trusted. Callers run them
+# by their absolute cache path.
 
 GITLEAKS_URL="https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
 GITLEAKS_TAR_SHA="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
@@ -33,83 +33,126 @@ cleanup() {
 }
 trap cleanup EXIT
 
-download_verified() {
-  local url="$1"
-  local expected_sha="$2"
-  local dest="$3"
-  curl -fsSL --retry 3 --retry-delay 2 -o "${dest}" "${url}"
-  printf '%s  %s\n' "${expected_sha}" "${dest}" | sha256sum --strict -c - >/dev/null
-}
-
 bin_hash_matches() {
   local path="$1"
   local expected_sha="$2"
   [ -x "${path}" ] && printf '%s  %s\n' "${expected_sha}" "${path}" | sha256sum --strict -c - >/dev/null 2>&1
 }
 
-install_gitleaks() {
-  local bin="${BIN_DIR}/gitleaks"
-  if bin_hash_matches "${bin}" "${GITLEAKS_BIN_SHA}"; then
-    return 0
+# Deterministic hash-verified lookup order:
+#   1. DELTA_CRDT_TOOL_CACHE
+#   2. ${XDG_CACHE_HOME}/delta-crdt-prop
+#   3. ${HOME}/.cache/delta-crdt-prop
+find_cached_bin() {
+  local name="$1"
+  local expected_sha="$2"
+  local candidates=()
+  if [ -n "${DELTA_CRDT_TOOL_CACHE:-}" ]; then
+    candidates+=("${DELTA_CRDT_TOOL_CACHE}/bin/${name}")
   fi
-  local tmp
-  tmp="$(mktemp -d)"
-  CLEANUP_DIRS+=("${tmp}")
-  download_verified "${GITLEAKS_URL}" "${GITLEAKS_TAR_SHA}" "${tmp}/gitleaks.tar.gz"
-  local member
-  member="$(tar -tzf "${tmp}/gitleaks.tar.gz" | grep -E '(^|/)gitleaks$' | head -n 1)"
-  tar -xzf "${tmp}/gitleaks.tar.gz" -O "${member}" > "${tmp}/gitleaks"
-  chmod +x "${tmp}/gitleaks"
-  bin_hash_matches "${tmp}/gitleaks" "${GITLEAKS_BIN_SHA}"
-  mv -f "${tmp}/gitleaks" "${bin}"
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then
+    candidates+=("${XDG_CACHE_HOME}/delta-crdt-prop/bin/${name}")
+  fi
+  if [ -n "${HOME:-}" ]; then
+    candidates+=("${HOME}/.cache/delta-crdt-prop/bin/${name}")
+  fi
+  local cand
+  for cand in "${candidates[@]}"; do
+    if bin_hash_matches "${cand}" "${expected_sha}"; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done
+  return 1
 }
 
-install_cargo_audit() {
-  local bin="${BIN_DIR}/cargo-audit"
-  if bin_hash_matches "${bin}" "${CARGO_AUDIT_BIN_SHA}"; then
-    return 0
-  fi
-  local tmp
-  tmp="$(mktemp -d)"
-  CLEANUP_DIRS+=("${tmp}")
-  download_verified "${CARGO_AUDIT_URL}" "${CARGO_AUDIT_TAR_SHA}" "${tmp}/cargo-audit.tgz"
-  local member
-  member="$(tar -tzf "${tmp}/cargo-audit.tgz" | grep -E '(^|/)cargo-audit$' | head -n 1)"
-  tar -xzf "${tmp}/cargo-audit.tgz" -O "${member}" > "${tmp}/cargo-audit"
-  chmod +x "${tmp}/cargo-audit"
-  bin_hash_matches "${tmp}/cargo-audit" "${CARGO_AUDIT_BIN_SHA}"
-  mv -f "${tmp}/cargo-audit" "${bin}"
+extract_tar_member() {
+  local archive="$1"
+  local suffix="$2"
+  local dest="$3"
+  python3 -I -B - "${archive}" "${suffix}" "${dest}" <<'PY'
+import shutil
+import sys
+import tarfile
+
+archive, suffix, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+with tarfile.open(archive, "r:gz") as tf:
+    chosen = None
+    for member in tf.getmembers():
+        if not member.isfile():
+            continue
+        name = member.name.lstrip("./")
+        if name == suffix or name.endswith("/" + suffix):
+            chosen = member
+            break
+    if chosen is None:
+        raise SystemExit(f"FAIL: member ending with {suffix} not found in {archive}")
+    src = tf.extractfile(chosen)
+    if src is None:
+        raise SystemExit(f"FAIL: could not read member {chosen.name} from {archive}")
+    with src, open(dest, "wb") as out:
+        shutil.copyfileobj(src, out)
+PY
 }
 
-install_wasm_opt() {
-  local bin="${BIN_DIR}/wasm-opt"
-  if bin_hash_matches "${bin}" "${WASM_OPT_BIN_SHA}"; then
+install_tool() {
+  local name="$1"
+  local url="$2"
+  local tar_sha="$3"
+  local bin_sha="$4"
+  local member_suffix="$5"
+
+  mkdir -p "${BIN_DIR}"
+  local target="${BIN_DIR}/${name}"
+  if bin_hash_matches "${target}" "${bin_sha}"; then
     return 0
   fi
+
+  local cached=""
+  if cached="$(find_cached_bin "${name}" "${bin_sha}")"; then
+    cp -f "${cached}" "${target}"
+    chmod +x "${target}"
+    if bin_hash_matches "${target}" "${bin_sha}"; then
+      return 0
+    fi
+    rm -f "${target}"
+    echo "FAIL: copied cached ${name} failed SHA-256 verification" >&2
+    exit 1
+  fi
+
+  if [ "${OFFLINE}" = "1" ]; then
+    echo "FAIL: DELTA_CRDT_OFFLINE=1 and hash-verified ${name} not found in cache" >&2
+    exit 1
+  fi
+
   local tmp
   tmp="$(mktemp -d)"
   CLEANUP_DIRS+=("${tmp}")
-  download_verified "${WASM_OPT_URL}" "${WASM_OPT_TAR_SHA}" "${tmp}/binaryen.tar.gz"
-  local member
-  member="$(tar -tzf "${tmp}/binaryen.tar.gz" | grep -E '(^|/)bin/wasm-opt$' | head -n 1)"
-  tar -xzf "${tmp}/binaryen.tar.gz" -O "${member}" > "${tmp}/wasm-opt"
-  chmod +x "${tmp}/wasm-opt"
-  bin_hash_matches "${tmp}/wasm-opt" "${WASM_OPT_BIN_SHA}"
-  mv -f "${tmp}/wasm-opt" "${bin}"
+  local archive="${tmp}/${name}.tar.gz"
+  curl -fsSL --retry 3 --retry-delay 2 -o "${archive}" "${url}"
+  printf '%s  %s\n' "${tar_sha}" "${archive}" | sha256sum --strict -c - >/dev/null
+  extract_tar_member "${archive}" "${member_suffix}" "${tmp}/${name}"
+  chmod +x "${tmp}/${name}"
+  if bin_hash_matches "${tmp}/${name}" "${bin_sha}"; then
+    mv -f "${tmp}/${name}" "${target}"
+    return 0
+  fi
+  echo "FAIL: extracted ${name} failed SHA-256 verification" >&2
+  exit 1
 }
 
 case "${MODE}" in
   security)
-    install_gitleaks
-    install_cargo_audit
+    install_tool "gitleaks" "${GITLEAKS_URL}" "${GITLEAKS_TAR_SHA}" "${GITLEAKS_BIN_SHA}" "gitleaks"
+    install_tool "cargo-audit" "${CARGO_AUDIT_URL}" "${CARGO_AUDIT_TAR_SHA}" "${CARGO_AUDIT_BIN_SHA}" "cargo-audit"
     ;;
   wasm)
-    install_wasm_opt
+    install_tool "wasm-opt" "${WASM_OPT_URL}" "${WASM_OPT_TAR_SHA}" "${WASM_OPT_BIN_SHA}" "bin/wasm-opt"
     ;;
   all)
-    install_gitleaks
-    install_cargo_audit
-    install_wasm_opt
+    install_tool "gitleaks" "${GITLEAKS_URL}" "${GITLEAKS_TAR_SHA}" "${GITLEAKS_BIN_SHA}" "gitleaks"
+    install_tool "cargo-audit" "${CARGO_AUDIT_URL}" "${CARGO_AUDIT_TAR_SHA}" "${CARGO_AUDIT_BIN_SHA}" "cargo-audit"
+    install_tool "wasm-opt" "${WASM_OPT_URL}" "${WASM_OPT_TAR_SHA}" "${WASM_OPT_BIN_SHA}" "bin/wasm-opt"
     ;;
   *)
     echo "Usage: $0 [security|wasm|all]" >&2

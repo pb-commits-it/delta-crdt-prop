@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" role="img" aria-labelledby="scale-title scale-desc">
+  <title id="scale-title">delta-crdt-prop v0.2.0 Scaling Throughput (CPU-Only)</title>
+  <desc id="scale-desc">Empirically measured release-build CPU-only throughput and O(n log n) scaling across N = 1,000, 10,000, and 50,000 for DocMap, Fugue, ContextMerkle, and DeltaLog. GPU: not measured.</desc>
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .panel { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 10; }
+      .title { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 20px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 12px; fill: #475569; }
+      .h3 { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .axis { stroke: #94a3b8; stroke-width: 1.25; }
+      .grid { stroke: #e2e8f0; stroke-width: 1; stroke-dasharray: 3,3; }
+      .tick { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #475569; }
+      .label { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; fill: #1e293b; }
+      .val { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #0f172a; }
+      .th { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 700; fill: #334155; }
+      .td { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #1e293b; }
+      .bar1k { fill: #93c5fd; }
+      .bar10k { fill: #3b82f6; }
+      .bar50k { fill: #1d4ed8; }
+      .c-doc { stroke: #2563eb; fill: #2563eb; }
+      .c-fugue { stroke: #059669; fill: #059669; }
+      .c-merkle { stroke: #7c3aed; fill: #7c3aed; }
+      .c-log { stroke: #d97706; fill: #d97706; }
+      .line { fill: none; stroke-width: 2.5; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="980" height="540" />
+
+  <!-- Header -->
+  <text class="title" x="32" y="38">delta-crdt-prop v0.2.0 — O(n log n) Scaling &amp; Throughput (N ∈ {1k, 10k, 50k})</text>
+  <text class="subtitle" x="32" y="58">Measured via delta-crdt-sim bench-report --samples 1000 --scaling · AMD Ryzen 7 9700X · Rust 1.100.1 --release · CPU-only (GPU: not measured)</text>
+
+  <!-- Left Panel: Wall-Clock Time vs N (log-log) -->
+  <rect class="panel" x="32" y="74" width="452" height="264" />
+  <text class="h3" x="48" y="98">Wall-Clock Scaling (ms vs N, log–log axes)</text>
+
+  <!-- Plot region: x in [104, 456] for N in [1k, 50k]; y in [116, 294] for ms in [0.1, 200] -->
+  <!-- Gridlines Y: 0.1ms (y=294), 1ms (y=240), 10ms (y=186), 100ms (y=132) -->
+  <line class="grid" x1="104" y1="294" x2="456" y2="294" />
+  <line class="grid" x1="104" y1="240" x2="456" y2="240" />
+  <line class="grid" x1="104" y1="186" x2="456" y2="186" />
+  <line class="grid" x1="104" y1="132" x2="456" y2="132" />
+  <!-- Gridlines X: 1k (x=118), 10k (x=318), 50k (x=444) -->
+  <line class="grid" x1="118" y1="114" x2="118" y2="294" />
+  <line class="grid" x1="318" y1="114" x2="318" y2="294" />
+  <line class="grid" x1="444" y1="114" x2="444" y2="294" />
+  <!-- Axes -->
+  <line class="axis" x1="104" y1="114" x2="104" y2="294" />
+  <line class="axis" x1="104" y1="294" x2="456" y2="294" />
+
+  <text class="tick" x="98" y="298" text-anchor="end">0.1 ms</text>
+  <text class="tick" x="98" y="244" text-anchor="end">1 ms</text>
+  <text class="tick" x="98" y="190" text-anchor="end">10 ms</text>
+  <text class="tick" x="98" y="136" text-anchor="end">100 ms</text>
+  <text class="tick" x="118" y="311" text-anchor="middle">N = 1,000</text>
+  <text class="tick" x="318" y="311" text-anchor="middle">N = 10,000</text>
+  <text class="tick" x="444" y="311" text-anchor="middle">N = 50,000</text>
+
+  <!-- Data polylines: y = 240 - 54 * log10(ms) -->
+  <!-- DeltaLog encode + verify: 2.646ms (217.2), 27.909ms (161.9), 117.291ms (128.3) -->
+  <polyline class="line c-log" points="118,217.2 318,161.9 444,128.3" />
+  <circle class="c-log" cx="118" cy="217.2" r="4" />
+  <circle class="c-log" cx="318" cy="161.9" r="4" />
+  <circle class="c-log" cx="444" cy="128.3" r="4" />
+
+  <!-- DocMap put_lww + decode: 0.506ms (256.0), 4.852ms (203.0), 30.093ms (160.2) -->
+  <polyline class="line c-doc" points="118,256.0 318,203.0 444,160.2" />
+  <circle class="c-doc" cx="118" cy="256.0" r="4" />
+  <circle class="c-doc" cx="318" cy="203.0" r="4" />
+  <circle class="c-doc" cx="444" cy="160.2" r="4" />
+
+  <!-- Fugue insert_slice + decode: 0.278ms (270.0), 2.873ms (215.3), 25.411ms (164.1) -->
+  <polyline class="line c-fugue" points="118,270.0 318,215.3 444,164.1" />
+  <circle class="c-fugue" cx="118" cy="270.0" r="4" />
+  <circle class="c-fugue" cx="318" cy="215.3" r="4" />
+  <circle class="c-fugue" cx="444" cy="164.1" r="4" />
+
+  <!-- ContextMerkle build (d=6): 0.181ms (280.1), 0.946ms (241.3), 4.351ms (205.5) -->
+  <polyline class="line c-merkle" points="118,280.1 318,241.3 444,205.5" />
+  <circle class="c-merkle" cx="118" cy="280.1" r="4" />
+  <circle class="c-merkle" cx="318" cy="241.3" r="4" />
+  <circle class="c-merkle" cx="444" cy="205.5" r="4" />
+
+  <!-- Legend inside Left Panel -->
+  <circle class="c-log" cx="56" cy="328" r="4" />
+  <text class="tick" x="66" y="331">DeltaLog</text>
+  <circle class="c-doc" cx="144" cy="328" r="4" />
+  <text class="tick" x="154" y="331">DocMap</text>
+  <circle class="c-fugue" cx="222" cy="328" r="4" />
+  <text class="tick" x="232" y="331">Fugue</text>
+  <circle class="c-merkle" cx="294" cy="328" r="4" />
+  <text class="tick" x="304" y="331">ContextMerkle (d=6)</text>
+
+  <!-- Right Panel: Sustained Throughput at N=50,000 -->
+  <rect class="panel" x="500" y="74" width="448" height="264" />
+  <text class="h3" x="516" y="98">Sustained Throughput at N = 50,000 (ops/sec, log scale)</text>
+
+  <!-- Horizontal bars: x0=516, width scale log10(ops) in [5.0 (100k), 7.2 (15.8M)] -> 360px -->
+  <!-- ContextMerkle: 11.49M ops/s -> log10=7.06 -> (2.06/2.2)*340 = 318px -->
+  <text class="label" x="516" y="132">ContextMerkle build (d=6)</text>
+  <rect x="516" y="140" width="318" height="22" rx="4" fill="#7c3aed" />
+  <text class="val" x="842" y="155">11.49M/s</text>
+
+  <!-- Fugue: 1.97M ops/s -> log10=6.294 -> (1.294/2.2)*340 = 200px -->
+  <text class="label" x="516" y="184">Fugue insert_slice + decode</text>
+  <rect x="516" y="192" width="200" height="22" rx="4" fill="#059669" />
+  <text class="val" x="724" y="207">1.97M/s</text>
+
+  <!-- DocMap: 1.66M ops/s -> log10=6.220 -> (1.220/2.2)*340 = 189px -->
+  <text class="label" x="516" y="236">DocMap put_lww + decode</text>
+  <rect x="516" y="244" width="189" height="22" rx="4" fill="#2563eb" />
+  <text class="val" x="713" y="259">1.66M/s</text>
+
+  <!-- DeltaLog: 426k ops/s -> log10=5.630 -> (0.630/2.2)*340 = 97px -->
+  <text class="label" x="516" y="288">DeltaLog encode + verify (SHA-256 chain)</text>
+  <rect x="516" y="296" width="97" height="22" rx="4" fill="#d97706" />
+  <text class="val" x="621" y="311">426k/s</text>
+
+  <!-- Bottom Panel: Exact Measured Table -->
+  <rect class="panel" x="32" y="354" width="916" height="162" />
+  <text class="h3" x="48" y="378">Measured Scaling Summary (per-item ratio = t(N_k) / ((N_k / N_{k-1}) · t(N_{k-1})); 1.00× = linear)</text>
+
+  <text class="th" x="48" y="402">Operation</text>
+  <text class="th" x="284" y="402">N = 1,000</text>
+  <text class="th" x="438" y="402">N = 10,000 (10× ratio)</text>
+  <text class="th" x="668" y="402">N = 50,000 (5× ratio)</text>
+  <text class="th" x="860" y="402">Complexity</text>
+  <line class="axis" x1="48" y1="409" x2="932" y2="409" />
+
+  <text class="td" x="48" y="429">DocMap put_lww + decode</text>
+  <text class="td" x="284" y="429">0.506 ms (1.98M/s)</text>
+  <text class="td" x="438" y="429">4.852 ms (2.06M/s · 0.96×)</text>
+  <text class="td" x="668" y="429">30.093 ms (1.66M/s · 1.24×)</text>
+  <text class="td" x="860" y="429">O(n log n)</text>
+
+  <text class="td" x="48" y="453">Fugue insert_slice + decode</text>
+  <text class="td" x="284" y="453">0.278 ms (3.60M/s)</text>
+  <text class="td" x="438" y="453">2.873 ms (3.48M/s · 1.03×)</text>
+  <text class="td" x="668" y="453">25.411 ms (1.97M/s · 1.77×)</text>
+  <text class="td" x="860" y="453">O(n log n)</text>
+
+  <text class="td" x="48" y="477">ContextMerkle build (d=6)</text>
+  <text class="td" x="284" y="477">0.181 ms (5.53M/s)</text>
+  <text class="td" x="438" y="477">0.946 ms (10.57M/s · 0.52×)</text>
+  <text class="td" x="668" y="477">4.351 ms (11.49M/s · 0.92×)</text>
+  <text class="td" x="860" y="477">O(n + 2^d)</text>
+
+  <text class="td" x="48" y="501">DeltaLog encode + verify</text>
+  <text class="td" x="284" y="501">2.646 ms (378k/s)</text>
+  <text class="td" x="438" y="501">27.909 ms (358k/s · 1.05×)</text>
+  <text class="td" x="668" y="501">117.291 ms (426k/s · 0.84×)</text>
+  <text class="td" x="860" y="501">O(n)</text>
+</svg>

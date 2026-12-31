@@ -380,12 +380,50 @@ fn decode_field_key(key: &[u8]) -> Result<(&[u8], u8, &[u8]), WireError> {
 }
 
 /// Returns `true` iff `candidate_escaped` is a strict descendant of `target_escaped`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn is_strict_descendant(candidate_escaped: &[u8], target_escaped: &[u8]) -> bool {
     let prefix = &target_escaped[..target_escaped.len() - 2];
     candidate_escaped.len() >= prefix.len() + 2
         && candidate_escaped.starts_with(prefix)
         && candidate_escaped[prefix.len()] == 0x00
         && candidate_escaped[prefix.len() + 1] == 0x01
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn strict_ancestor_prefixes(escaped_path: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx + 1 < escaped_path.len() {
+        if escaped_path[idx] == 0x00 {
+            let next = escaped_path[idx + 1];
+            if next == 0x01 {
+                out.push(&escaped_path[..idx]);
+            } else if next == 0x00 {
+                break;
+            }
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_suffix2(prefix: &[u8], b0: u8, b1: u8) -> Vec<u8> {
+    let mut v = Vec::with_capacity(prefix.len() + 2);
+    v.extend_from_slice(prefix);
+    v.push(b0);
+    v.push(b1);
+    v
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_suffix1(base: &[u8], b0: u8) -> Vec<u8> {
+    let mut v = Vec::with_capacity(base.len() + 1);
+    v.extend_from_slice(base);
+    v.push(b0);
+    v
 }
 
 /// Extracts the `[..term_end]` escaped path slice from an already-validated `fields` key.
@@ -1167,8 +1205,9 @@ impl DocMap {
     /// - any strict descendant under `escaped_path`,
     /// - any conflicting kind directly at `escaped_path`,
     /// - any non-map entry (`Lww`, `Set`, `Text`) directly at a strict ancestor
-    ///   prefix of `escaped_path` (checked in `O(1)` via `is_strict_descendant(escaped_path, kp)`).
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    ///   prefix of `escaped_path`.
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
     fn retire_conflicts(
         &mut self,
         escaped_path: &[u8],
@@ -1200,6 +1239,74 @@ impl DocMap {
                 || (keep_kind.is_some() && is_strict_descendant(escaped_path, tp))
                 || (same && keep_kind != Some(DocKind::Text));
             if should_clear {
+                let d = fugue.clear();
+                if !d.is_bottom() {
+                    text_deltas.push((tp.clone(), d));
+                }
+            }
+        }
+        (fields_retire, text_deltas)
+    }
+
+    /// Native `O(depth * log n + m log n)` range-indexed conflict retirement
+    /// over `BTreeMap`-backed `fields` and sorted `texts`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retire_conflicts(
+        &mut self,
+        escaped_path: &[u8],
+        keep_kind: Option<DocKind>,
+    ) -> (LwwMap<Vec<u8>, Vec<u8>>, TextEntries) {
+        let prefix = &escaped_path[..escaped_path.len() - 2];
+        let desc_lo = with_suffix2(prefix, 0x00, 0x01);
+        let sub_hi = with_suffix2(prefix, 0x00, 0x02);
+        let ancestors = if keep_kind.is_some() {
+            strict_ancestor_prefixes(escaped_path)
+        } else {
+            Vec::new()
+        };
+
+        let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ancestors.len() + 2);
+        for &anc in &ancestors {
+            ranges.push((with_suffix2(anc, 0x00, 0x00), with_suffix2(anc, 0x00, 0x01)));
+        }
+        match keep_kind {
+            Some(DocKind::Lww) => {
+                ranges.push((with_suffix1(escaped_path, FIELD_KIND_SET), sub_hi.clone()));
+            }
+            Some(DocKind::Set) => {
+                ranges.push((
+                    with_suffix1(escaped_path, FIELD_KIND_LWW),
+                    with_suffix1(escaped_path, FIELD_KIND_SET),
+                ));
+                ranges.push((desc_lo.clone(), sub_hi.clone()));
+            }
+            Some(DocKind::Text | DocKind::Map) | None => {
+                ranges.push((escaped_path.to_vec(), sub_hi.clone()));
+            }
+        }
+        let fields_retire = self.fields.remove_byte_ranges(&ranges);
+
+        let mut text_deltas: Vec<(Vec<u8>, Fugue<char>)> = Vec::new();
+        if !self.texts.is_empty() {
+            for &anc in &ancestors {
+                let anc_path = with_suffix2(anc, 0x00, 0x00);
+                if let Ok(idx) = self.find_text(&anc_path) {
+                    let d = self.texts[idx].1.clear();
+                    if !d.is_bottom() {
+                        text_deltas.push((anc_path, d));
+                    }
+                }
+            }
+            let text_lo = if keep_kind == Some(DocKind::Text) {
+                desc_lo.as_slice()
+            } else {
+                escaped_path
+            };
+            let start = self.texts.partition_point(|(p, _)| p.as_slice() < text_lo);
+            let end = self
+                .texts
+                .partition_point(|(p, _)| p.as_slice() < sub_hi.as_slice());
+            for (tp, fugue) in &mut self.texts[start..end] {
                 let d = fugue.clear();
                 if !d.is_bottom() {
                     text_deltas.push((tp.clone(), d));

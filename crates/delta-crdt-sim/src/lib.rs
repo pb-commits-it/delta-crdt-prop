@@ -12,7 +12,9 @@ pub mod rng;
 pub mod sha256;
 
 pub use adversarial::{AdversarialRow, run_adversarial_report};
-pub use bench::{BenchReport, CompressionRow, LatencyStats, run_benchmarks};
+pub use bench::{
+    BenchReport, CompressionRow, LatencyStats, ScalingRow, run_benchmarks, run_scaling_benchmarks,
+};
 pub use byzantine::{
     ByzantineConfig, ByzantineReport, run_byzantine_proof, verify_equivocation_semilattice_safety,
 };

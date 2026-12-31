@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 620" width="980" height="620" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">delta-crdt-prop v0.2.0 Architecture</title>
+  <desc id="arch-desc">Layered architecture of delta-crdt-prop v0.2.0 showing the zero-dependency no_std Rust core, split compact (&lt;60 KiB) and full WebAssembly modules, zero-dependency TypeScript SDK, and deterministic simulator.</desc>
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 10; }
+      .core-box { fill: #eff6ff; stroke: #2563eb; stroke-width: 2; rx: 12; }
+      .sub-box { fill: #ffffff; stroke: #93c5fd; stroke-width: 1.25; rx: 8; }
+      .wasm-compact { fill: #ecfdf5; stroke: #059669; stroke-width: 2; rx: 10; }
+      .wasm-full { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 2; rx: 10; }
+      .ts-box { fill: #fffbeb; stroke: #d97706; stroke-width: 2; rx: 10; }
+      .sim-box { fill: #fef2f2; stroke: #dc2626; stroke-width: 1.75; rx: 10; }
+      .title { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 20px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #475569; }
+      .h2 { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .h3 { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 700; fill: #1e293b; }
+      .body { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #334155; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #1e293b; }
+      .badge-green { fill: #059669; }
+      .badge-purple { fill: #7c3aed; }
+      .badge-blue { fill: #2563eb; }
+      .badge-text { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #ffffff; }
+      .arrow { stroke: #475569; stroke-width: 1.75; fill: none; marker-end: url(#arrowhead); }
+    </style>
+    <marker id="arrowhead" markerWidth="9" markerHeight="6" refX="8" refY="3" orient="auto">
+      <polygon points="0 0, 9 3, 0 6" fill="#475569" />
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="980" height="620" />
+
+  <!-- Header -->
+  <text class="title" x="32" y="40">delta-crdt-prop v0.2.0 — Layered Architecture &amp; Split WebAssembly Artifacts</text>
+  <text class="subtitle" x="32" y="60">Zero external Rust crates · Zero runtime npm dependencies · MSRV 1.85.0 · Canonical DCRD v1 wire tags 0x01–0x0E</text>
+
+  <!-- Core Crate -->
+  <rect class="core-box" x="32" y="78" width="916" height="218" />
+  <text class="h2" x="50" y="102">crates/delta-crdt</text>
+  <rect class="badge-blue" x="190" y="88" width="232" height="20" rx="5" />
+  <text class="badge-text" x="200" y="102">#![no_std] + alloc · forbid(unsafe_code)</text>
+  <text class="mono" x="628" y="102">O(n log n) decode · join · rebuild · GC · Merkle</text>
+
+  <!-- Row 1 inside Core: Foundations -->
+  <rect class="sub-box" x="50" y="116" width="286" height="58" />
+  <text class="h3" x="62" y="135">CausalContext &amp; DeltaBuffer</text>
+  <text class="body" x="62" y="151">Sorted interval-set DVV · bucket filter/exclude</text>
+  <text class="mono" x="62" y="166">u64::MAX checked · SplitMix64 route_key</text>
+
+  <rect class="sub-box" x="348" y="116" width="290" height="58" />
+  <text class="h3" x="360" y="135">FIPS 180-4 SHA-256 &amp; SyncSession (0x09)</text>
+  <text class="body" x="360" y="151">Injective ContextMerkle (d=1..8) · MerkleCache</text>
+  <text class="mono" x="360" y="166">1-RTT InSync · 4-ary Probe · Ack continuation</text>
+
+  <rect class="sub-box" x="650" y="116" width="280" height="58" />
+  <text class="h3" x="662" y="135">Offline Storage Codecs (0x0D–0x0E)</text>
+  <text class="body" x="662" y="151">Header-bound Snapshot · Frame-verified DeltaLog</text>
+  <text class="mono" x="662" y="166">O(1) append · segment replay · anchor verify</text>
+
+  <!-- Row 2 inside Core: 5 CRDTs -->
+  <rect class="sub-box" x="50" y="186" width="166" height="94" />
+  <text class="h3" x="62" y="206">AW-ORSet (0x02)</text>
+  <text class="body" x="62" y="224">Add-wins OR-Set</text>
+  <text class="body" x="62" y="240">0 tombstones</text>
+  <text class="mono" x="62" y="258">CausalDigest (0x06)</text>
+  <text class="mono" x="62" y="272">bounded chunks</text>
+
+  <rect class="sub-box" x="226" y="186" width="166" height="94" />
+  <text class="h3" x="238" y="206">MV-Register (0x03)</text>
+  <text class="body" x="238" y="224">Multi-value siblings</text>
+  <text class="body" x="238" y="240">0 tombstones</text>
+  <text class="mono" x="238" y="258">CausalDigest (0x06)</text>
+  <text class="mono" x="238" y="272">bounded chunks</text>
+
+  <rect class="sub-box" x="402" y="186" width="166" height="94" />
+  <text class="h3" x="414" y="206">LWW-Map (0x04)</text>
+  <text class="body" x="414" y="224">Causal DotMap</text>
+  <text class="body" x="414" y="240">0 tombstones</text>
+  <text class="mono" x="414" y="258">CausalDigest (0x06)</text>
+  <text class="mono" x="414" y="272">O(log n) BTreeMap</text>
+
+  <rect class="sub-box" x="578" y="186" width="166" height="94" />
+  <text class="h3" x="590" y="206">FugueMax (0x05)</text>
+  <text class="body" x="590" y="224">Non-interleaving text</text>
+  <text class="body" x="590" y="240">2-round GC + clear()</text>
+  <text class="mono" x="590" y="258">FugueDigest (0x07)</text>
+  <text class="mono" x="590" y="272">orphans auto-repair</text>
+
+  <rect class="sub-box" x="754" y="186" width="176" height="94" />
+  <text class="h3" x="766" y="206">DocMap (0x0A–0x0C)</text>
+  <text class="body" x="766" y="224">LWW + Set + Text + Map</text>
+  <text class="body" x="766" y="240">Bounded paths (d&lt;=16)</text>
+  <text class="mono" x="766" y="258">O(d·log n) overwrite</text>
+  <text class="mono" x="766" y="272">2-round Doc GC</text>
+
+  <!-- Arrows from Core to WASM & Sim -->
+  <line class="arrow" x1="255" y1="296" x2="255" y2="332" />
+  <line class="arrow" x1="690" y1="296" x2="690" y2="332" />
+
+  <!-- Split WASM Layer -->
+  <rect class="wasm-compact" x="32" y="336" width="444" height="120" />
+  <text class="h2" x="48" y="360">Compact WASM (default)</text>
+  <rect class="badge-green" x="236" y="346" width="136" height="20" rx="5" />
+  <text class="badge-text" x="246" y="360">&lt; 60 KiB Raw Gate</text>
+  <text class="mono" x="48" y="382">stable: 57,772 B (gzip 27,842 B) · MSRV: 60,457 B</text>
+  <text class="body" x="48" y="401">AW-ORSet · MV-Register · LWW-Map · Fugue · StabilityTracker</text>
+  <text class="body" x="48" y="418">OP_CAPABILITIES (budget-exempt) · OP_MERKLE_DIGEST (full tree)</text>
+  <text class="mono" x="48" y="438">64 MiB freelist · 1 MiB input cap · UnsupportedFeature (-11)</text>
+
+  <rect class="wasm-full" x="496" y="336" width="452" height="120" />
+  <text class="h2" x="512" y="360">Full WASM (--features full)</text>
+  <rect class="badge-purple" x="716" y="346" width="216" height="20" rx="5" />
+  <text class="badge-text" x="726" y="360">&lt;= 90 KiB stable / &lt;= 96 KiB MSRV</text>
+  <text class="mono" x="512" y="382">stable: 91,763 B (gzip 42,640 B) · MSRV: 94,599 B</text>
+  <text class="body" x="512" y="401">All compact ops + sync-slice (OP_DIGEST/DELTA_SINCE_BUCKETS)</text>
+  <text class="body" x="512" y="418">DocMap + DocStabilityTracker (junk-path anti-starvation)</text>
+  <text class="mono" x="512" y="438">In-place Snapshot · O(1) DeltaLog append · &gt;1 MiB segment replay</text>
+
+  <!-- Arrows from WASM to TS SDK -->
+  <line class="arrow" x1="255" y1="456" x2="255" y2="492" />
+  <line class="arrow" x1="590" y1="456" x2="590" y2="492" />
+
+  <!-- Bottom Row: TS SDK and Simulator -->
+  <rect class="ts-box" x="32" y="496" width="600" height="96" />
+  <text class="h2" x="48" y="520">ts/ — TypeScript SDK v0.2.0 (0 runtime deps, strict + erasableSyntaxOnly)</text>
+  <text class="body" x="48" y="540">Auto-detects runtime.capabilities · DocMapHandle · DocStabilityTrackerHandle · DeltaLogAppender</text>
+  <text class="body" x="48" y="558">SyncFrameCodec (0x09) + syncHandles (4-ary Probe + Ack continuation / compact fallback)</text>
+  <text class="mono" x="48" y="576">Strict UTF-16 validation · Transparent &gt;1 MiB log segment replay · 44 Node WASM tests</text>
+
+  <rect class="sim-box" x="652" y="496" width="296" height="96" />
+  <text class="h2" x="668" y="520">crates/delta-crdt-sim</text>
+  <text class="body" x="668" y="540">8-peer 500k-op chaos &amp; 200k-op Byzantine proofs</text>
+  <text class="body" x="668" y="558">Non-vacuous 14-tag wire/lattice fuzzer (0 panics)</text>
+  <text class="mono" x="668" y="576">bench-report --scaling · adversarial-report</text>
+</svg>

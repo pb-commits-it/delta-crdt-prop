@@ -1,9 +1,13 @@
-//! CPU-only microbenchmarks and delta-vs-full-state wire compression measurements.
+//! CPU-only microbenchmarks, delta-vs-full-state wire compression
+//! measurements, and `O(n log n)` scaling throughput measurements.
 
 use std::hint::black_box;
 use std::time::Instant;
 
-use delta_crdt::{AwOrSet, Fugue, JoinSemilattice, LwwMap, MvRegister, WireEncode};
+use delta_crdt::{
+    AwOrSet, CausalContext, ContextMerkle, DeltaLog, DocMap, Dot, Fugue, JoinSemilattice, LwwMap,
+    MvRegister, Snapshot, StorageLimits, SyncableCrdt, WireDecode, WireEncode, WireTag,
+};
 
 /// Latency summary in nanoseconds over `samples` measured operations.
 #[derive(Clone, Debug)]
@@ -37,10 +41,26 @@ pub struct CompressionRow {
     pub ratio: f64,
 }
 
+/// One throughput & scaling-ratio row at scale `N`.
+#[derive(Clone, Debug)]
+pub struct ScalingRow {
+    /// Operation label.
+    pub operation: &'static str,
+    /// Problem size `N` (`1_000`, `10_000`, or `50_000`).
+    pub n: usize,
+    /// Wall-clock duration in milliseconds.
+    pub millis: f64,
+    /// Effective throughput (`N / seconds`).
+    pub ops_per_sec: f64,
+    /// Per-item scaling ratio relative to the previous scale (`t(N_k)/(factor * t(N_{k-1}))`;
+    /// equals `t(10N) / (10 * t(N))` for `1,000 -> 10,000`).
+    pub scale_factor_ratio: Option<f64>,
+}
+
 /// Full benchmark report produced by [`run_benchmarks`].
 #[derive(Clone, Debug)]
 pub struct BenchReport {
-    /// Latency rows for delta-mutators and delta-joins.
+    /// Latency rows for delta-mutators, delta-joins, Merkle, and storage codecs.
     pub latencies: Vec<LatencyStats>,
     /// Wire size compression rows across scales `N ∈ {100, 1_000, 10_000}`.
     pub compression: Vec<CompressionRow>,
@@ -154,11 +174,29 @@ fn run_compression_benchmarks() -> Vec<CompressionRow> {
             last_f.encode_to_vec().expect("enc").len(),
             f.encode_to_vec().expect("enc").len(),
         ));
+
+        let mut dm = DocMap::new();
+        let mut last_dm = DocMap::bottom();
+        for i in 0..n {
+            let key = format!("k{i:05}");
+            let val = format!("v{i:05}").into_bytes();
+            last_dm = dm
+                .put_lww(1, &["items", key.as_str()], val, i as u64 + 1)
+                .expect("doc");
+        }
+        compression.push(compression_row(
+            "DocMap",
+            n,
+            last_dm.encode_to_vec().expect("enc").len(),
+            dm.encode_to_vec().expect("enc").len(),
+        ));
     }
     compression
 }
 
-/// Runs CPU-only latency and wire-compression benchmarks across all 4 CRDTs.
+/// Runs CPU-only latency and wire-compression benchmarks across all 5 CRDTs,
+/// `ContextMerkle`, `Snapshot`, and `DeltaLog`.
+#[allow(clippy::too_many_lines)]
 pub fn run_benchmarks(samples: usize) -> BenchReport {
     let mut latencies = Vec::new();
 
@@ -253,8 +291,208 @@ pub fn run_benchmarks(samples: usize) -> BenchReport {
         },
     ));
 
+    // 5. DocMap put_lww + join on a 1,000-key document
+    let mut doc_src = DocMap::new();
+    let mut doc_dst = DocMap::new();
+    let doc_keys: Vec<String> = (0..1_000).map(|i| format!("k{i:04}")).collect();
+    for (i, key) in doc_keys.iter().enumerate() {
+        let d = doc_src
+            .put_lww(1, &["items", key.as_str()], b"seed".to_vec(), i as u64 + 1)
+            .expect("seed doc");
+        doc_dst.join(&d);
+    }
+    let mut doc_deltas = Vec::with_capacity(samples * 8);
+    latencies.push(measure_batched(
+        "DocMap put_lww (N=1,000)",
+        samples,
+        8,
+        |i| {
+            let key = &doc_keys[i % doc_keys.len()];
+            let d = doc_src
+                .put_lww(
+                    1,
+                    &["items", key.as_str()],
+                    b"upd".to_vec(),
+                    5_000 + i as u64,
+                )
+                .expect("doc put");
+            doc_deltas.push(black_box(d));
+        },
+    ));
+    latencies.push(measure_batched(
+        "DocMap delta join (N=1,000)",
+        samples,
+        8,
+        |i| {
+            doc_dst.join(black_box(&doc_deltas[i % doc_deltas.len()]));
+        },
+    ));
+
+    // 6. ContextMerkle build (1,000 replicas, depth=4)
+    let mut m_set = AwOrSet::<u64>::new();
+    for r in 1..=1_000u64 {
+        let _ = m_set.insert(r, r % 64).expect("merkle seed");
+    }
+    let merkle_samples = samples.min(200);
+    latencies.push(measure_batched(
+        "ContextMerkle (1k rep, d=4)",
+        merkle_samples,
+        1,
+        |_| {
+            let tree = m_set.merkle_tree(4).expect("merkle");
+            let _ = black_box(tree.root());
+        },
+    ));
+
+    // 7. Snapshot capture + verify (100 DocMap keys)
+    let mut snap_doc = DocMap::new();
+    for i in 0..100u64 {
+        let k = format!("k{i:03}");
+        let _ = snap_doc
+            .put_lww(1, &["snap", k.as_str()], b"payload-value".to_vec(), i + 1)
+            .expect("snap seed");
+    }
+    let limits = StorageLimits::default();
+    let storage_samples = samples.min(200);
+    latencies.push(measure_batched(
+        "Snapshot cap+verify (100 keys)",
+        storage_samples,
+        1,
+        |i| {
+            let wire = Snapshot::encode_in_place(i as u64 + 1, &snap_doc).expect("snap enc");
+            let dec = Snapshot::decode_with_limits(black_box(&wire), &limits).expect("snap dec");
+            let _ = black_box(dec.digest());
+        },
+    ));
+
+    // 8. DeltaLog append (1 record, O(1) incremental frame)
+    let (_, h0) = DeltaLog::encode_header(WireTag::DocMap, 0, [0u8; 32]).expect("hdr");
+    let sample_delta = snap_doc
+        .put_lww(1, &["snap", "inc"], b"v".to_vec(), 999)
+        .expect("d")
+        .encode_to_vec()
+        .expect("enc");
+    latencies.push(measure_batched(
+        "DeltaLog encode_next_frame",
+        storage_samples,
+        4,
+        |i| {
+            let frame = DeltaLog::encode_next_frame(
+                WireTag::DocMap,
+                i as u64,
+                h0,
+                black_box(&sample_delta),
+                &limits,
+            )
+            .expect("frame");
+            let _ = black_box(frame.1);
+        },
+    ));
+
     BenchReport {
         latencies,
         compression: run_compression_benchmarks(),
     }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn push_scaling_series(
+    rows: &mut Vec<ScalingRow>,
+    operation: &'static str,
+    mut run_at_n: impl FnMut(usize) -> f64,
+) {
+    let scales = [1_000usize, 10_000, 50_000];
+    let mut prev: Option<(usize, f64)> = None;
+    for &n in &scales {
+        let millis = run_at_n(n);
+        let secs = millis / 1e3;
+        let ops_per_sec = if secs > 0.0 { (n as f64) / secs } else { 0.0 };
+        let ratio = prev.map(|(pn, pm)| {
+            let factor = (n as f64) / (pn as f64);
+            if pm > 0.0 {
+                millis / (factor * pm)
+            } else {
+                0.0
+            }
+        });
+        rows.push(ScalingRow {
+            operation,
+            n,
+            millis,
+            ops_per_sec,
+            scale_factor_ratio: ratio,
+        });
+        prev = Some((n, millis));
+    }
+}
+
+/// Runs `O(n log n)` scaling throughput measurements across
+/// `N ∈ {1_000, 10_000, 50_000}` (CPU-only; GPU: not measured; no wall-clock
+/// pass/fail ceilings).
+pub fn run_scaling_benchmarks() -> Vec<ScalingRow> {
+    let mut rows = Vec::new();
+    let limits = StorageLimits::default();
+
+    // 1. DocMap put_lww + wire roundtrip
+    push_scaling_series(&mut rows, "DocMap put_lww + decode", |n| {
+        let keys: Vec<String> = (0..n).map(|i| format!("k{i:06}")).collect();
+        let t0 = Instant::now();
+        let mut doc = DocMap::new();
+        for (i, k) in keys.iter().enumerate() {
+            let _ = doc
+                .put_lww(1, &["items", k.as_str()], b"v".to_vec(), i as u64 + 1)
+                .expect("put");
+        }
+        let wire = doc.encode_to_vec().expect("enc");
+        let parsed = DocMap::decode_from_slice(black_box(&wire)).expect("dec");
+        let _ = black_box(parsed.len());
+        t0.elapsed().as_secs_f64() * 1e3
+    });
+
+    // 2. Fugue insert_slice + wire decode
+    push_scaling_series(&mut rows, "Fugue insert_slice + decode", |n| {
+        let chars = vec!['a'; n];
+        let t0 = Instant::now();
+        let mut f = Fugue::<char>::new();
+        let _ = f.insert_slice(1, 0, &chars).expect("ins");
+        let wire = f.encode_to_vec().expect("enc");
+        let dec = Fugue::<char>::decode_from_slice(black_box(&wire)).expect("dec");
+        let _ = black_box(dec.len());
+        t0.elapsed().as_secs_f64() * 1e3
+    });
+
+    // 3. ContextMerkle build across N distinct replicas (depth=6)
+    push_scaling_series(&mut rows, "ContextMerkle build (d=6)", |n| {
+        let dots: Vec<Dot> = (1..=n as u64)
+            .map(|r| Dot::new(r, 1).expect("dot"))
+            .collect();
+        let ctx = CausalContext::from_dots(dots).expect("unique");
+        let t0 = Instant::now();
+        let tree = ContextMerkle::from_contexts(WireTag::AwOrSet, 6, &[&ctx, &ctx]).expect("tree");
+        let _ = black_box(tree.root());
+        t0.elapsed().as_secs_f64() * 1e3
+    });
+
+    // 4. DeltaLog O(1) incremental frame encode + full decode verification
+    push_scaling_series(&mut rows, "DeltaLog encode + verify", |n| {
+        let mut s = AwOrSet::<u64>::new();
+        let sample_delta = s.insert(1, 1).expect("ins").encode_to_vec().expect("enc");
+        let t0 = Instant::now();
+        let (mut raw, mut hash) =
+            DeltaLog::encode_header(WireTag::AwOrSet, 0, [0u8; 32]).expect("hdr");
+        let mut seq = 0u64;
+        for _ in 0..n {
+            let (ns, nh, frame) =
+                DeltaLog::encode_next_frame(WireTag::AwOrSet, seq, hash, &sample_delta, &limits)
+                    .expect("frame");
+            raw.extend_from_slice(&frame);
+            seq = ns;
+            hash = nh;
+        }
+        let dec = DeltaLog::decode_with_limits(black_box(&raw), &limits).expect("dec");
+        let _ = black_box(dec.head());
+        t0.elapsed().as_secs_f64() * 1e3
+    });
+
+    rows
 }

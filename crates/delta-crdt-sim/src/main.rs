@@ -14,7 +14,7 @@ use delta_crdt::{
 };
 use delta_crdt_sim::{
     ByzantineConfig, ChaosConfig, CrdtChaosSummary, FuzzConfig, run_adversarial_report,
-    run_benchmarks, run_byzantine_proof, run_chaos_proof, run_lattice_fuzz,
+    run_benchmarks, run_byzantine_proof, run_chaos_proof, run_lattice_fuzz, run_scaling_benchmarks,
 };
 
 fn usage() {
@@ -24,7 +24,7 @@ fn usage() {
          chaos-proof      [--peers N] [--ops N] [--seed N] [--drop-pct N] [--dup-pct N] [--max-delay N]\n  \
          byzantine-proof  [--peers N] [--byzantine N] [--ops N] [--seed N] [--drop-pct N] [--dup-pct N] [--max-delay N]\n  \
          lattice-fuzz     [--trials N] [--wire-cases N] [--seed N]\n  \
-         bench-report     [--samples N]\n  \
+         bench-report     [--samples N] [--scaling]\n  \
          adversarial-report\n  \
          wire-vectors"
     );
@@ -251,10 +251,12 @@ fn cmd_lattice_fuzz(args: &[String]) -> Result<ExitCode, String> {
 
 fn cmd_bench_report(args: &[String]) -> Result<ExitCode, String> {
     let mut samples = 1_000usize;
+    let mut scaling = false;
     let mut idx = 0usize;
     while idx < args.len() {
         match args[idx].as_str() {
             "--samples" => samples = parse_usize_arg(args, &mut idx, "--samples")?,
+            "--scaling" => scaling = true,
             other => return Err(format!("unknown option: {other}")),
         }
         idx += 1;
@@ -284,6 +286,24 @@ fn cmd_bench_report(args: &[String]) -> Result<ExitCode, String> {
             "{:<12} {:>8} {:>12} {:>14} {:>11.1}x",
             row.crdt, row.live_items, row.delta_bytes, row.full_state_bytes, row.ratio
         );
+    }
+    if scaling {
+        println!();
+        println!("=== scaling throughput (N in {{1k, 10k, 50k}}; CPU-only; GPU: not measured) ===");
+        println!(
+            "{:<32} {:>8} {:>12} {:>14} {:>12}",
+            "Operation", "N", "time (ms)", "ops/sec", "per-item ratio"
+        );
+        for row in run_scaling_benchmarks() {
+            let ratio_str = match row.scale_factor_ratio {
+                Some(r) => format!("{r:.2}x"),
+                None => "-".to_string(),
+            };
+            println!(
+                "{:<32} {:>8} {:>12.3} {:>14.0} {:>12}",
+                row.operation, row.n, row.millis, row.ops_per_sec, ratio_str
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

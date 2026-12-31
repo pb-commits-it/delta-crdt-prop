@@ -53,6 +53,41 @@ impl<K: Ord, V> Default for LwwMap<K, V> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl<V: Ord + Clone> LwwMap<Vec<u8>, V> {
+    /// Removes all keys falling inside any `[lo, hi)` byte range in
+    /// `O(ranges * log n + m log n)` time without scanning unrelated keys.
+    #[must_use]
+    pub(crate) fn remove_byte_ranges(&mut self, ranges: &[(Vec<u8>, Vec<u8>)]) -> Self {
+        let mut to_remove: Vec<Vec<u8>> = Vec::new();
+        for (lo, hi) in ranges {
+            self.entries
+                .collect_range_keys(lo, hi, |_| true, &mut to_remove);
+        }
+        if to_remove.is_empty() {
+            return Self::bottom();
+        }
+        let mut retired: Vec<Dot> = Vec::new();
+        for key in &to_remove {
+            if let Some(vals) = self.entries.remove(key.as_slice()) {
+                for (dot, _) in vals {
+                    retired.push(dot);
+                }
+            }
+        }
+        if retired.is_empty() {
+            return Self::bottom();
+        }
+        let delta_ctx = CausalContext::from_dot_set(retired);
+        self.state_version = self.state_version.wrapping_add(1);
+        Self {
+            entries: OrderedMap::new(),
+            ctx: delta_ctx,
+            state_version: 0,
+        }
+    }
+}
+
 impl<K: Ord, V> LwwMap<K, V> {
     /// Creates an empty `LWW-Map` (bottom element).
     pub fn new() -> Self {
@@ -275,8 +310,9 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
     /// Removes all locally observed keys matching `predicate` in a single linear
     /// pass (`O(n log n)` worst case across all targets), returning the minimal
     /// retirement delta.
+    #[cfg(target_arch = "wasm32")]
     #[must_use]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[inline(never)]
     pub(crate) fn remove_where(&mut self, predicate: &mut dyn FnMut(&K) -> bool) -> Self {
         let mut retired: Vec<Dot> = Vec::new();
         self.entries.retain(|k, vals| {

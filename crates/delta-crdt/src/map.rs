@@ -268,6 +268,26 @@ impl<K: Ord, V> OrderedMap<K, V> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl<V> OrderedMap<Vec<u8>, V> {
+    /// Appends clones of all keys in `[lo, hi)` satisfying `predicate` into
+    /// `out` in `O(log n + m)` time without scanning the rest of the map.
+    pub(crate) fn collect_range_keys(
+        &self,
+        lo: &[u8],
+        hi: &[u8],
+        mut predicate: impl FnMut(&[u8]) -> bool,
+        out: &mut Vec<Vec<u8>>,
+    ) {
+        use core::ops::Bound::{Excluded, Included};
+        for (k, _) in self.inner.range::<[u8], _>((Included(lo), Excluded(hi))) {
+            if predicate(k.as_slice()) {
+                out.push(k.clone());
+            }
+        }
+    }
+}
+
 impl<'a, K: Ord, V> IntoIterator for &'a OrderedMap<K, V> {
     type Item = (&'a K, &'a V);
     type IntoIter = Iter<'a, K, V>;

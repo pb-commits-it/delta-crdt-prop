@@ -5,8 +5,8 @@
 use std::time::Instant;
 
 use delta_crdt::{
-    AwOrSet, CausalContext, DeltaCrdt, Dot, Fugue, JoinSemilattice, StabilityTracker, WireDecode,
-    WireEncode, WireTag, WireWriter,
+    AwOrSet, CausalContext, ContextMerkle, DeltaCrdt, DeltaLog, DocMap, Dot, Fugue,
+    JoinSemilattice, StabilityTracker, StorageLimits, WireDecode, WireEncode, WireTag, WireWriter,
 };
 
 /// One adversarial scenario measurement.
@@ -206,6 +206,47 @@ pub fn run_adversarial_report() -> Vec<AdversarialRow> {
     tracker.observe_local(1, doc.context(), doc.deleted_context());
     let (_, ms) = time(|| doc.compact_tombstones(&tracker));
     push("GC of a fully deleted 100k-char run", 0, ms);
+
+    // v0.2 worst-case scenarios
+    let mut big_doc = DocMap::new();
+    for i in 0..100_000usize {
+        let k = format!("k{i:06}");
+        let _ = big_doc
+            .put_lww(1, &["items", k.as_str()], b"v".to_vec(), i as u64 + 1)
+            .expect("doc put");
+    }
+    let doc_bytes = big_doc.encode_to_vec().expect("doc enc");
+    let (_, ms) = time(|| DocMap::decode_from_slice(&doc_bytes).expect("doc dec"));
+    push("DocMap decode, 100k nested keys", doc_bytes.len(), ms);
+
+    let merkle_ctx =
+        CausalContext::from_dots((1..=200_000u64).map(|r| dot(r, 1)).collect()).expect("unique");
+    let (_, ms) = time(|| {
+        ContextMerkle::from_contexts(WireTag::AwOrSet, 8, &[&merkle_ctx, &merkle_ctx])
+            .expect("merkle")
+    });
+    push("ContextMerkle build, 200k replicas (depth=8)", 0, ms);
+
+    let limits = StorageLimits::default();
+    let mut s_one = AwOrSet::<u64>::new();
+    let one_delta = s_one
+        .insert(1, 1)
+        .expect("ins")
+        .encode_to_vec()
+        .expect("enc");
+    let (mut log_bytes, mut hash) =
+        DeltaLog::encode_header(WireTag::AwOrSet, 0, [0u8; 32]).expect("hdr");
+    let mut rec_seq = 0u64;
+    for _ in 0..10_000usize {
+        let (ns, nh, frame) =
+            DeltaLog::encode_next_frame(WireTag::AwOrSet, rec_seq, hash, &one_delta, &limits)
+                .expect("frame");
+        log_bytes.extend_from_slice(&frame);
+        rec_seq = ns;
+        hash = nh;
+    }
+    let (_, ms) = time(|| DeltaLog::decode_with_limits(&log_bytes, &limits).expect("log dec"));
+    push("DeltaLog decode + verify, 10k records", log_bytes.len(), ms);
 
     rows
 }
