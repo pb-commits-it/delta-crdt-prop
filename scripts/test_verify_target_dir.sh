@@ -8,8 +8,10 @@ if [ -d "${HOME:-}/.local/bin" ]; then
   export PATH="${HOME}/.local/bin:${PATH}"
 fi
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 MAX_WASM_BYTES=61440
+MAX_WASM_FULL_STABLE=92160
+MAX_WASM_FULL_MSRV=98304
 
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "${TMP_ROOT}"' EXIT
@@ -41,19 +43,43 @@ check_wasm_artifacts() {
   local wasm_dir="${target_dir}/wasm32-unknown-unknown/wasm-release"
   local stable_opt="${wasm_dir}/delta_crdt_wasm.opt.wasm"
   local msrv_opt="${wasm_dir}/delta_crdt_wasm.msrv.opt.wasm"
+  local stable_full="${wasm_dir}/delta_crdt_wasm_full.opt.wasm"
+  local msrv_full="${wasm_dir}/delta_crdt_wasm_full.msrv.opt.wasm"
 
   for f in "${stable_opt}" "${msrv_opt}"; do
     if [ ! -f "${f}" ]; then
-      echo "FAIL [${label}]: missing expected WASM artifact ${f}" >&2
+      echo "FAIL [${label}]: missing expected compact WASM artifact ${f}" >&2
       exit 1
     fi
     local sz
     sz="$(wc -c < "${f}")"
     if [ "${sz}" -le 0 ] || [ "${sz}" -ge "${MAX_WASM_BYTES}" ]; then
-      echo "FAIL [${label}]: unexpected WASM size ${sz} B for ${f} (expected 1..$((MAX_WASM_BYTES - 1)))" >&2
+      echo "FAIL [${label}]: unexpected compact WASM size ${sz} B for ${f} (expected 1..$((MAX_WASM_BYTES - 1)))" >&2
       exit 1
     fi
   done
+
+  if [ ! -f "${stable_full}" ]; then
+    echo "FAIL [${label}]: missing expected full stable WASM artifact ${stable_full}" >&2
+    exit 1
+  fi
+  local sfsz
+  sfsz="$(wc -c < "${stable_full}")"
+  if [ "${sfsz}" -le 0 ] || [ "${sfsz}" -gt "${MAX_WASM_FULL_STABLE}" ]; then
+    echo "FAIL [${label}]: unexpected full stable WASM size ${sfsz} B (expected 1..${MAX_WASM_FULL_STABLE})" >&2
+    exit 1
+  fi
+
+  if [ ! -f "${msrv_full}" ]; then
+    echo "FAIL [${label}]: missing expected full MSRV WASM artifact ${msrv_full}" >&2
+    exit 1
+  fi
+  local mfsz
+  mfsz="$(wc -c < "${msrv_full}")"
+  if [ "${mfsz}" -le 0 ] || [ "${mfsz}" -gt "${MAX_WASM_FULL_MSRV}" ]; then
+    echo "FAIL [${label}]: unexpected full MSRV WASM size ${mfsz} B (expected 1..${MAX_WASM_FULL_MSRV})" >&2
+    exit 1
+  fi
 }
 
 check_poison_untouched() {
@@ -70,7 +96,9 @@ check_poison_untouched() {
   fi
   for stray in \
     "${POISON_DIR}/delta_crdt_wasm.opt.wasm" \
-    "${POISON_DIR}/delta_crdt_wasm.msrv.opt.wasm"; do
+    "${POISON_DIR}/delta_crdt_wasm.msrv.opt.wasm" \
+    "${POISON_DIR}/delta_crdt_wasm_full.opt.wasm" \
+    "${POISON_DIR}/delta_crdt_wasm_full.msrv.opt.wasm"; do
     if [ -e "${stray}" ]; then
       echo "FAIL [${label}]: unexpected artifact written inside repo target/: ${stray}" >&2
       exit 1
@@ -87,7 +115,7 @@ check_poison_untouched "absolute"
 echo "==> [test_verify_target_dir] Case 2: relative external CARGO_TARGET_DIR"
 REL_TARGET="${TMP_ROOT}/rel-target"
 (
-  cd "${REPO_COPY}"
+  CDPATH='' cd -- "${REPO_COPY}"
   CARGO_TARGET_DIR="../rel-target" ./scripts/verify.sh
 )
 check_wasm_artifacts "${REL_TARGET}" "relative"

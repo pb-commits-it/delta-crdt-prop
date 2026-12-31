@@ -124,46 +124,69 @@ impl FugueDigest {
 
     /// Encodes the digest body with an explicit `has_orphans` (`0 | 1`) flag so
     /// it can be embedded inside composite messages without relying on EOF.
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn encode_body_framed(&self, w: &mut WireWriter) -> Result<(), WireError> {
-        self.ctx.encode_body(w)?;
-        self.deleted.encode_body(w)?;
-        self.pruned.encode_body(w)?;
-        self.cleared_ro.encode_body(w)?;
-        if self.orphans.is_empty() {
-            w.write_u8(0)
-        } else {
-            w.write_u8(1)?;
-            self.orphans.encode_body(w)
-        }
+        encode_fugue_digest_inner(self, w, true)
     }
 
     /// Decodes a framed digest body written by [`Self::encode_body_framed`].
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn decode_body_framed(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let [ctx, deleted, pruned, cleared_ro] = decode_fugue_contexts(r)?;
-        let orphans = match r.read_u8()? {
-            0 => CausalContext::new(),
-            1 => {
-                let orphans = CausalContext::decode_body(r)?;
-                if orphans.is_empty()
-                    || !orphans.is_subset_of(&ctx)
-                    || !orphans.is_disjoint(&pruned)
-                {
-                    return Err(WireError::InvalidData);
-                }
-                orphans
-            }
-            _ => return Err(WireError::InvalidData),
-        };
-        Ok(Self {
-            ctx,
-            deleted,
-            pruned,
-            cleared_ro,
-            orphans,
-        })
+        decode_fugue_digest_inner(r, true)
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn encode_fugue_digest_inner(
+    d: &FugueDigest,
+    w: &mut WireWriter,
+    framed: bool,
+) -> Result<(), WireError> {
+    d.ctx.encode_body(w)?;
+    d.deleted.encode_body(w)?;
+    d.pruned.encode_body(w)?;
+    d.cleared_ro.encode_body(w)?;
+    if d.orphans.is_empty() {
+        if framed {
+            w.write_u8(0)?;
+        }
+        return Ok(());
+    }
+    if framed {
+        w.write_u8(1)?;
+    }
+    d.orphans.encode_body(w)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn decode_fugue_digest_inner(
+    r: &mut WireReader<'_>,
+    framed: bool,
+) -> Result<FugueDigest, WireError> {
+    let [ctx, deleted, pruned, cleared_ro] = decode_fugue_contexts(r)?;
+    let has_orphans = if framed {
+        match r.read_u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(WireError::InvalidData),
+        }
+    } else {
+        r.remaining() != 0
+    };
+    let orphans = if has_orphans {
+        let orphans = CausalContext::decode_body(r)?;
+        if orphans.is_empty() || !orphans.is_subset_of(&ctx) || !orphans.is_disjoint(&pruned) {
+            return Err(WireError::InvalidData);
+        }
+        orphans
+    } else {
+        CausalContext::new()
+    };
+    Ok(FugueDigest {
+        ctx,
+        deleted,
+        pruned,
+        cleared_ro,
+        orphans,
+    })
 }
 
 impl WireEncode for FugueDigest {
@@ -173,14 +196,7 @@ impl WireEncode for FugueDigest {
     /// so a digest without stranded nodes is byte-identical to the original
     /// four-context format (readable by older peers).
     fn encode_body(&self, w: &mut WireWriter) -> Result<(), WireError> {
-        self.ctx.encode_body(w)?;
-        self.deleted.encode_body(w)?;
-        self.pruned.encode_body(w)?;
-        self.cleared_ro.encode_body(w)?;
-        if self.orphans.is_empty() {
-            return Ok(());
-        }
-        self.orphans.encode_body(w)
+        encode_fugue_digest_inner(self, w, false)
     }
 }
 
@@ -202,25 +218,7 @@ fn decode_fugue_contexts(r: &mut WireReader<'_>) -> Result<[CausalContext; 4], W
 impl WireDecode for FugueDigest {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn decode_body(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let [ctx, deleted, pruned, cleared_ro] = decode_fugue_contexts(r)?;
-        // Optional trailing field; an explicitly encoded empty set is not
-        // canonical.
-        let orphans = if r.remaining() == 0 {
-            CausalContext::new()
-        } else {
-            let orphans = CausalContext::decode_body(r)?;
-            if orphans.is_empty() || !orphans.is_subset_of(&ctx) || !orphans.is_disjoint(&pruned) {
-                return Err(WireError::InvalidData);
-            }
-            orphans
-        };
-        Ok(Self {
-            ctx,
-            deleted,
-            pruned,
-            cleared_ro,
-            orphans,
-        })
+        decode_fugue_digest_inner(r, false)
     }
 }
 

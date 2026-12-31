@@ -165,11 +165,12 @@ impl<K: Ord, V> LwwMap<K, V> {
 
     /// Returns the interval-compressed [`CausalContext`] of all currently live dots.
     pub fn live_context(&self) -> CausalContext {
-        let dots: Vec<Dot> = self
-            .entries
-            .values()
-            .flat_map(|vals| vals.iter().map(|(d, _)| *d))
-            .collect();
+        let mut dots: Vec<Dot> = Vec::new();
+        for vals in self.entries.values() {
+            for &(d, _) in vals {
+                dots.push(d);
+            }
+        }
         CausalContext::from_dot_set(dots)
     }
 }
@@ -275,7 +276,8 @@ impl<K: Ord + Clone, V: Ord + Clone> LwwMap<K, V> {
     /// pass (`O(n log n)` worst case across all targets), returning the minimal
     /// retirement delta.
     #[must_use]
-    pub(crate) fn remove_where(&mut self, mut predicate: impl FnMut(&K) -> bool) -> Self {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(crate) fn remove_where(&mut self, predicate: &mut dyn FnMut(&K) -> bool) -> Self {
         let mut retired: Vec<Dot> = Vec::new();
         self.entries.retain(|k, vals| {
             if predicate(k) {
@@ -527,49 +529,24 @@ impl<K: Ord + WireAtom, V: WireAtom> WireDecode for LwwMap<K, V> {
             .saturating_add(V::MIN_WIRE_BYTES);
         let key_count = r.read_len(min_entry)?;
         let mut raw_entries: Vec<(K, DotValues<V>)> = Vec::with_capacity(key_count);
-        let mut all_dots: Vec<Dot> = Vec::new();
 
         for _ in 0..key_count {
             let key = K::decode_atom(r)?;
-            if let Some((prev_key, _)) = raw_entries.last() {
-                if &key <= prev_key {
-                    return Err(WireError::InvalidData);
-                }
-            }
             let val_count = r.read_len(V::MIN_WIRE_BYTES.saturating_add(3))?;
             if val_count == 0 {
                 return Err(WireError::InvalidData);
             }
             let mut vals = Vec::with_capacity(val_count);
-            let mut prev_dot: Option<Dot> = None;
             for _ in 0..val_count {
                 let dot = r.read_dot()?;
-                if let Some(pd) = prev_dot {
-                    if dot <= pd {
-                        return Err(WireError::InvalidData);
-                    }
-                }
-                if !ctx.contains(dot) {
-                    return Err(WireError::InvalidData);
-                }
-                all_dots.push(dot);
                 let timestamp = r.read_u64()?;
                 let value = V::decode_atom(r)?;
-                prev_dot = Some(dot);
                 vals.push((dot, LwwValue { timestamp, value }));
             }
             raw_entries.push((key, vals));
         }
-        // One sort + linear scan rejects a dot shared by two keys.
-        if CausalContext::from_dots(all_dots).is_none() {
-            return Err(WireError::InvalidData);
-        }
 
-        Ok(Self {
-            entries: OrderedMap::from_sorted_unique(raw_entries),
-            ctx,
-            state_version: 0,
-        })
+        Self::from_parts(raw_entries, ctx)
     }
 }
 

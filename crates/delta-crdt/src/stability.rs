@@ -82,6 +82,16 @@ impl StabilityTracker {
         Self { rows }
     }
 
+    /// Creates a tracker from an already-sorted, deduplicated slice of peer IDs.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(crate) fn from_sorted_peers(peers: &[ReplicaId]) -> Self {
+        let mut rows = Vec::new();
+        for &peer in peers {
+            rows.push((peer, CausalContext::new(), CausalContext::new()));
+        }
+        Self { rows }
+    }
+
     /// Returns the number of tracked peers in the cluster.
     pub fn peer_count(&self) -> usize {
         self.rows.len()

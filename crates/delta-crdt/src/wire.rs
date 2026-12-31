@@ -182,11 +182,14 @@ impl WireWriter {
     /// Writes the 6-byte `DCRD` v1 header with `tag`.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn write_header(&mut self, tag: WireTag) -> Result<(), WireError> {
-        self.ensure_capacity(6)?;
-        self.buf.extend_from_slice(&WIRE_MAGIC);
-        self.buf.push(WIRE_VERSION);
-        self.buf.push(tag as u8);
-        Ok(())
+        self.write_raw_bytes(&[
+            WIRE_MAGIC[0],
+            WIRE_MAGIC[1],
+            WIRE_MAGIC[2],
+            WIRE_MAGIC[3],
+            WIRE_VERSION,
+            tag as u8,
+        ])
     }
 
     /// Writes raw bytes without a length prefix, enforcing [`MAX_WIRE_BYTES`].
@@ -302,6 +305,7 @@ impl<'a> WireReader<'a> {
     }
 
     /// Asserts that all bytes in the input slice were consumed.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn finish(&self) -> Result<(), WireError> {
         if self.pos == self.buf.len() {
             Ok(())
@@ -364,10 +368,7 @@ impl<'a> WireReader<'a> {
     /// Reads a fixed-width little-endian `u64`.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn read_u64_le(&mut self) -> Result<u64, WireError> {
-        let s = self.take_slice(8)?;
-        Ok(u64::from_le_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
+        Ok(u64::from_le_bytes(self.read_fixed_8()?))
     }
 
     /// Reads a fixed 8-byte array.
@@ -485,6 +486,54 @@ impl<'a> WireReader<'a> {
     }
 }
 
+/// Safe RFC 3629 UTF-8 byte sequence validator without SIMD lookup tables.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn is_valid_utf8(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            i += 1;
+            continue;
+        }
+        let (width, min_b1, max_b1) = match b0 {
+            0xC2..=0xDF => (2, 0x80u8, 0xBFu8),
+            0xE0 => (3, 0xA0, 0xBF),
+            0xE1..=0xEC | 0xEE..=0xEF => (3, 0x80, 0xBF),
+            0xED => (3, 0x80, 0x9F),
+            0xF0 => (4, 0x90, 0xBF),
+            0xF1..=0xF3 => (4, 0x80, 0xBF),
+            0xF4 => (4, 0x80, 0x8F),
+            _ => return false,
+        };
+        if i + width > bytes.len() {
+            return false;
+        }
+        let b1 = bytes[i + 1];
+        if b1 < min_b1 || b1 > max_b1 {
+            return false;
+        }
+        if width >= 3 && (bytes[i + 2] & 0xC0) != 0x80 {
+            return false;
+        }
+        if width == 4 && (bytes[i + 3] & 0xC0) != 0x80 {
+            return false;
+        }
+        i += width;
+    }
+    true
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn encode_message_dyn(
+    tag: WireTag,
+    body: &mut dyn FnMut(&mut WireWriter) -> Result<(), WireError>,
+) -> Result<Vec<u8>, WireError> {
+    let mut w = WireWriter::begin(tag)?;
+    body(&mut w)?;
+    Ok(w.into_bytes())
+}
+
 /// Canonical binary wire encoding for top-level CRDTs and digests.
 pub trait WireEncode {
     /// Wire type tag written into the header.
@@ -495,9 +544,7 @@ pub trait WireEncode {
 
     /// Encodes the complete wire message (header + body) into a byte vector.
     fn encode_to_vec(&self) -> Result<Vec<u8>, WireError> {
-        let mut w = WireWriter::begin(Self::WIRE_TAG)?;
-        self.encode_body(&mut w)?;
-        Ok(w.into_bytes())
+        encode_message_dyn(Self::WIRE_TAG, &mut |w| self.encode_body(w))
     }
 }
 

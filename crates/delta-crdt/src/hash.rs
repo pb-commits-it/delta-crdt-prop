@@ -114,32 +114,49 @@ impl Sha256 {
 
     /// Absorbs `data` into the running hash state.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
 
-        if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
-            if data.len() < need {
-                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
-                self.buf_len += data.len();
-                return;
+        #[cfg(target_arch = "wasm32")]
+        {
+            for &b in data {
+                self.buf[self.buf_len] = b;
+                self.buf_len += 1;
+                if self.buf_len == 64 {
+                    let block = self.buf;
+                    compress(&mut self.state, &block);
+                    self.buf_len = 0;
+                }
             }
-            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
-            let block = self.buf;
-            compress(&mut self.state, &block);
-            self.buf_len = 0;
-            data = &data[need..];
         }
 
-        let mut chunks = data.chunks_exact(64);
-        for block in &mut chunks {
-            compress(&mut self.state, block);
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut data = data;
+            if self.buf_len > 0 {
+                let need = 64 - self.buf_len;
+                if data.len() < need {
+                    self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                    self.buf_len += data.len();
+                    return;
+                }
+                self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+                let block = self.buf;
+                compress(&mut self.state, &block);
+                self.buf_len = 0;
+                data = &data[need..];
+            }
 
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            self.buf[..rem.len()].copy_from_slice(rem);
-            self.buf_len = rem.len();
+            let mut chunks = data.chunks_exact(64);
+            for block in &mut chunks {
+                compress(&mut self.state, block);
+            }
+
+            let rem = chunks.remainder();
+            if !rem.is_empty() {
+                self.buf[..rem.len()].copy_from_slice(rem);
+                self.buf_len = rem.len();
+            }
         }
     }
 
@@ -147,20 +164,11 @@ impl Sha256 {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            compress(&mut self.state, &block);
-            self.buf.fill(0);
-        } else {
-            self.buf[self.buf_len..56].fill(0);
+        self.update(&[0x80]);
+        while self.buf_len != 56 {
+            self.update(&[0x00]);
         }
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        compress(&mut self.state, &block);
+        self.update(&bit_len.to_be_bytes());
 
         let mut out = [0u8; 32];
         for (idx, word) in self.state.iter().enumerate() {
@@ -196,7 +204,7 @@ impl Sha256 {
 
     /// Streams the canonical [`crate::CausalContext`] wire body for a sorted
     /// slice of canonical `(replica, lo, hi)` intervals directly into `self`.
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn update_ranges_body(&mut self, ranges: &[(ReplicaId, u64, u64)]) {
         let mut replica_count = 0usize;
         let mut prev: Option<ReplicaId> = None;
@@ -224,14 +232,66 @@ impl Sha256 {
             idx = end;
         }
     }
+
+    /// Streams the canonical [`crate::CausalContext`] wire body for intervals
+    /// in `ranges` whose replica routes into `bucket` at `depth` without
+    /// intermediate bucket allocations.
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    pub(crate) fn update_ranges_for_bucket(
+        &mut self,
+        ranges: &[(ReplicaId, u64, u64)],
+        depth: u8,
+        bucket: u16,
+    ) {
+        let mut replica_count = 0usize;
+        let mut prev: Option<ReplicaId> = None;
+        for &(r, _, _) in ranges {
+            if prev != Some(r) {
+                prev = Some(r);
+                if crate::sync::bucket_of(r, depth) == bucket {
+                    replica_count += 1;
+                }
+            }
+        }
+        self.update_uleb_usize(replica_count);
+        if replica_count == 0 {
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < ranges.len() {
+            let replica = ranges[idx].0;
+            let mut end = idx + 1;
+            while end < ranges.len() && ranges[end].0 == replica {
+                end += 1;
+            }
+            if crate::sync::bucket_of(replica, depth) == bucket {
+                self.update_uleb_u64(replica);
+                self.update_uleb_usize(end - idx);
+                for &(_, lo, hi) in &ranges[idx..end] {
+                    self.update_uleb_u64(lo);
+                    self.update_uleb_u64(hi);
+                }
+            }
+            idx = end;
+        }
+    }
+}
+
+/// Computes the 32-byte FIPS 180-4 SHA-256 digest over concatenated byte slices.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(crate) fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize()
 }
 
 /// Computes the 32-byte FIPS 180-4 SHA-256 digest of `data`.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize()
+    sha256_parts(&[data])
 }
 
 /// Computes the lowercase 64-character hexadecimal SHA-256 digest of `data`.

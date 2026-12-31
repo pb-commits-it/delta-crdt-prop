@@ -1,4 +1,5 @@
-//! Compact (`< 60 KiB`) zero-dependency WebAssembly C-ABI bindings for `delta-crdt`.
+//! Compact (`< 60 KiB`) and full (`--features full`) zero-dependency
+//! WebAssembly C-ABI bindings for `delta-crdt`.
 //!
 //! Safety architecture:
 //! - Owned Rust-side staging buffers (`input_buf` and `result_buf`) eliminate
@@ -30,11 +31,22 @@ mod alloc_wasm;
 
 use alloc::vec::Vec;
 
+use delta_crdt::doc::{byte_map_wire_weight, fugue_char_wire_weight};
+use delta_crdt::wire::is_valid_utf8;
 use delta_crdt::{
-    CausalContext, CausalDigest, ContextError, DeltaCrdt, Dot, Fugue, FugueDigest, FugueError,
-    JoinSemilattice, LwwMap, LwwValue, StabilityReport, StabilityTracker, WireDecode, WireEncode,
-    WireError, WireReader, WireTag, WireWriter,
+    CausalContext, CausalDigest, ContextError, ContextMerkle, DeltaCrdt, Dot, Fugue, FugueDigest,
+    FugueError, FugueNode, JoinSemilattice, LwwMap, LwwValue, StabilityReport, StabilityTracker,
+    SyncableCrdt, WireDecode, WireEncode, WireError, WireReader, WireTag, WireWriter,
 };
+
+#[cfg(feature = "doc")]
+use delta_crdt::doc::escape_staged_path;
+#[cfg(feature = "storage")]
+use delta_crdt::{
+    DELTA_LOG_HEADER_LEN, DeltaLog, SNAPSHOT_HEADER_LEN, Snapshot, StorageError, StorageLimits,
+};
+#[cfg(feature = "doc")]
+use delta_crdt::{DocDigest, DocError, DocMap, DocStabilityReport, DocStabilityTracker};
 
 const MAX_HANDLES: usize = 4096;
 const MAX_STABILITY_PEERS: usize = 4096;
@@ -43,7 +55,14 @@ const KIND_AWORSET: u32 = 1;
 const KIND_MVREG: u32 = 2;
 const KIND_LWWMAP: u32 = 3;
 const KIND_FUGUE: u32 = 4;
+const KIND_DOCMAP: u32 = 5;
 
+const CAP_MERKLE: i32 = 1;
+const CAP_SYNC_SLICE: i32 = 2;
+const CAP_DOC: i32 = 4;
+const CAP_STORAGE: i32 = 8;
+
+const OP_CAPABILITIES: u32 = 0;
 const OP_CREATE: u32 = 1;
 const OP_FREE: u32 = 2;
 const OP_ENCODE: u32 = 3;
@@ -52,11 +71,14 @@ const OP_DIGEST: u32 = 5;
 const OP_DELTA_SINCE: u32 = 6;
 const OP_LEN: u32 = 7;
 const OP_TOMBSTONE_COUNT: u32 = 8;
+const OP_MERKLE_DIGEST: u32 = 9;
 
 const OP_AWORSET_INSERT: u32 = 10;
 const OP_AWORSET_REMOVE: u32 = 11;
 const OP_AWORSET_CONTAINS: u32 = 12;
 const OP_AWORSET_ELEMENTS: u32 = 13;
+const OP_DIGEST_BUCKETS: u32 = 14;
+const OP_DELTA_SINCE_BUCKETS: u32 = 15;
 
 const OP_MVREG_WRITE: u32 = 20;
 const OP_MVREG_CLEAR: u32 = 21;
@@ -77,6 +99,30 @@ const OP_FUGUE_INSERT_TEXT: u32 = 46;
 
 const OP_STABILITY_CREATE: u32 = 50;
 const OP_STABILITY_OBSERVE: u32 = 51;
+const OP_DOC_STABILITY_CREATE: u32 = 52;
+const OP_DOC_STABILITY_OBSERVE: u32 = 53;
+
+const OP_DOC_PUT_LWW: u32 = 60;
+const OP_DOC_GET_LWW: u32 = 61;
+const OP_DOC_SET_INSERT: u32 = 62;
+const OP_DOC_SET_REMOVE: u32 = 63;
+const OP_DOC_SET_ELEMENTS: u32 = 64;
+const OP_DOC_TEXT_INSERT: u32 = 65;
+const OP_DOC_TEXT_DELETE: u32 = 66;
+const OP_DOC_TEXT_STRING: u32 = 67;
+const OP_DOC_REMOVE_PATH: u32 = 68;
+const OP_DOC_LIVE_KEYS: u32 = 69;
+const OP_DOC_STABILITY_REPORT: u32 = 70;
+const OP_DOC_COMPACT: u32 = 71;
+
+const OP_SNAPSHOT_ENCODE: u32 = 80;
+#[cfg(feature = "storage")]
+const OP_SNAPSHOT_RESTORE: u32 = 81;
+const OP_DELTALOG_INIT: u32 = 82;
+const OP_DELTALOG_APPEND: u32 = 83;
+#[cfg(feature = "storage")]
+const OP_DELTALOG_REPLAY: u32 = 84;
+const OP_DELTALOG_REPLAY_SEGMENT: u32 = 85;
 
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
@@ -91,6 +137,8 @@ const ERR_INDEX_OUT_OF_BOUNDS: i32 = -8;
 const ERR_ALLOC_FAILED: i32 = -9;
 /// Input too large, or not enough heap headroom to process it safely.
 const ERR_RESOURCE_LIMIT: i32 = -10;
+/// Opcode requires a feature not compiled into this WASM artifact.
+const ERR_UNSUPPORTED_FEATURE: i32 = -11;
 
 /// Largest delta / value input accepted by any call (1 MiB).
 pub const MAX_WASM_INPUT_BYTES: usize = 1024 * 1024;
@@ -108,12 +156,6 @@ const TEXT_INSERT_EXPANSION: usize = 384;
 const MAX_LOCAL_INPUT_BYTES: usize = MAX_WASM_INPUT_BYTES - 64 * 1024;
 /// Largest byte budget of one bounded `delta_since` chunk.
 const MAX_CHUNK_BYTES: usize = MAX_WASM_INPUT_BYTES - 64 * 1024;
-/// Worst-case encoded bytes of one Fugue node: three 20-byte dots, four
-/// flag bytes, a char, plus its dot's interval in the chunk's contexts.
-const FUGUE_NODE_WIRE_BYTES: usize = 136;
-/// Worst-case per-value wire overhead of a dot-store entry (dot, timestamp,
-/// length prefixes, key prefix, and its dot's context interval).
-const WIRE_ITEM_OVERHEAD: usize = 96;
 /// Smallest chunk budget tried before giving up on fitting the input cap.
 const MIN_CHUNK_BYTES: usize = 1024;
 /// Transient heap per chunk byte (selected clones, delta rebuild, encoding).
@@ -125,6 +167,14 @@ const DECODE_EXPANSION: usize = 48;
 /// Generation counter width; `slot` uses the low 12 bits of a handle.
 const MAX_GENERATION: u32 = (1 << 19) - 1;
 const SLOT_BITS: u32 = 12;
+
+#[cfg(feature = "storage")]
+const WASM_STORAGE_LIMITS: StorageLimits = StorageLimits {
+    max_snapshot_bytes: MAX_WASM_INPUT_BYTES,
+    max_log_bytes: MAX_WASM_INPUT_BYTES,
+    max_log_records: 65_536,
+    max_record_bytes: MAX_WASM_INPUT_BYTES,
+};
 
 type ByteMap = LwwMap<Vec<u8>, Vec<u8>>;
 type ByteEntries = Vec<(Vec<u8>, Vec<(Dot, LwwValue<Vec<u8>>)>)>;
@@ -150,6 +200,10 @@ enum Entry {
     DotMap(DotMapKind, ByteMap),
     Fugue(Fugue<char>),
     Stability(StabilityTracker),
+    #[cfg(feature = "doc")]
+    DocMap(DocMap),
+    #[cfg(feature = "doc")]
+    DocStability(DocStabilityTracker),
 }
 
 struct Slot {
@@ -204,7 +258,6 @@ impl Runtime {
             return ERR_INVALID_HANDLE;
         }
         slot.entry = None;
-        // Retire the slot rather than wrap, so a stale handle never revives.
         slot.generation = if slot.generation >= MAX_GENERATION {
             0
         } else {
@@ -223,51 +276,38 @@ fn slot_get_mut(slots: &mut [Slot], handle: u32) -> Result<&mut Entry, i32> {
     slot.entry.as_mut().ok_or(ERR_INVALID_HANDLE)
 }
 
+fn two_slots_mut(
+    slots: &mut [Slot],
+    first_handle: u32,
+    second_handle: u32,
+) -> Result<(&mut Entry, &Entry), i32> {
+    let (fg, fi) = unpack_handle(first_handle)?;
+    let (sg, si) = unpack_handle(second_handle)?;
+    if fi == si || fi >= slots.len() || si >= slots.len() {
+        return Err(ERR_INVALID_HANDLE);
+    }
+    let (lo, hi) = if fi < si { (fi, si) } else { (si, fi) };
+    let (left, right) = slots.split_at_mut(hi);
+    let (f_slot, s_slot) = if fi < si {
+        (&mut left[lo], &right[0])
+    } else {
+        (&mut right[0], &left[lo])
+    };
+    if f_slot.generation != fg || s_slot.generation != sg {
+        return Err(ERR_INVALID_HANDLE);
+    }
+    match (&mut f_slot.entry, &s_slot.entry) {
+        (Some(f), Some(s)) => Ok((f, s)),
+        _ => Err(ERR_INVALID_HANDLE),
+    }
+}
+
 fn slice_input(input_buf: &[u8], len: u32) -> Result<&[u8], i32> {
     let n = len as usize;
     if n > input_buf.len() {
         return Err(ERR_INVALID_INPUT);
     }
     Ok(&input_buf[..n])
-}
-
-/// Safe RFC 3629 UTF-8 byte sequence validator (eliminates ~1 KB of
-/// prebuilt `core::str::from_utf8` SIMD lookup tables from compact WASM).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn is_valid_utf8(bytes: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        if b0 < 0x80 {
-            i += 1;
-            continue;
-        }
-        let (width, min_b1, max_b1) = match b0 {
-            0xC2..=0xDF => (2, 0x80u8, 0xBFu8),
-            0xE0 => (3, 0xA0, 0xBF),
-            0xE1..=0xEC | 0xEE..=0xEF => (3, 0x80, 0xBF),
-            0xED => (3, 0x80, 0x9F),
-            0xF0 => (4, 0x90, 0xBF),
-            0xF1..=0xF3 => (4, 0x80, 0xBF),
-            0xF4 => (4, 0x80, 0x8F),
-            _ => return false,
-        };
-        if i + width > bytes.len() {
-            return false;
-        }
-        let b1 = bytes[i + 1];
-        if b1 < min_b1 || b1 > max_b1 {
-            return false;
-        }
-        if width >= 3 && (bytes[i + 2] & 0xC0) != 0x80 {
-            return false;
-        }
-        if width == 4 && (bytes[i + 3] & 0xC0) != 0x80 {
-            return false;
-        }
-        i += width;
-    }
-    true
 }
 
 /// Decodes UTF-8 already accepted by [`is_valid_utf8`] into scalars
@@ -322,9 +362,150 @@ fn store_encoded(result_buf: &mut Vec<u8>, encoded: Result<Vec<u8>, WireError>) 
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-fn encode_dot_map(kind: DotMapKind, map: &ByteMap) -> Result<Vec<u8>, WireError> {
-    let mut w = WireWriter::begin(kind.wire_tag())?;
-    map.context().encode_body(&mut w)?;
+fn store_merkle(
+    result_buf: &mut Vec<u8>,
+    merkle: Result<ContextMerkle, delta_crdt::SyncError>,
+) -> i32 {
+    let Ok(tree) = merkle else {
+        result_buf.clear();
+        return ERR_INVALID_INPUT;
+    };
+    let nodes = tree.nodes();
+    let count = nodes.len() as u16;
+    result_buf.clear();
+    result_buf.reserve(3 + nodes.len() * 32);
+    result_buf.push(tree.depth());
+    result_buf.extend_from_slice(&count.to_le_bytes());
+    for node in nodes {
+        result_buf.extend_from_slice(node);
+    }
+    OK
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn bounded_step(
+    result_buf: &mut Vec<u8>,
+    unbounded: bool,
+    budget: &mut usize,
+    encoded: Result<Vec<u8>, WireError>,
+    complete: bool,
+) -> Option<i32> {
+    let fits = encoded
+        .as_ref()
+        .is_ok_and(|b| b.len() <= MAX_WASM_INPUT_BYTES);
+    if unbounded || fits {
+        let code = store_encoded(result_buf, encoded);
+        return Some(if code == OK && !complete { 1 } else { code });
+    }
+    if *budget <= MIN_CHUNK_BYTES {
+        result_buf.clear();
+        return Some(ERR_RESOURCE_LIMIT);
+    }
+    *budget /= 2;
+    None
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn run_dotmap_bounded(
+    kind: DotMapKind,
+    map: &ByteMap,
+    peer: &CausalDigest,
+    arg1: u32,
+    result_buf: &mut Vec<u8>,
+) -> i32 {
+    let unbounded = arg1 == 0;
+    let mut budget = chunk_bytes(arg1);
+    let weight_fn: fn(&Vec<u8>, &LwwValue<Vec<u8>>) -> usize = byte_map_wire_weight;
+    loop {
+        let (delta, complete) = map.delta_since_bounded(peer, budget, weight_fn);
+        if let Some(rc) = bounded_step(
+            result_buf,
+            unbounded,
+            &mut budget,
+            encode_dot_map(kind, &delta),
+            complete,
+        ) {
+            return rc;
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn run_fugue_bounded(
+    fugue: &Fugue<char>,
+    peer: &FugueDigest,
+    arg1: u32,
+    result_buf: &mut Vec<u8>,
+) -> i32 {
+    let unbounded = arg1 == 0;
+    let mut budget = chunk_bytes(arg1);
+    let weight_fn: fn(&FugueNode<char>) -> usize = fugue_char_wire_weight;
+    loop {
+        let (delta, complete) = fugue.delta_since_bounded(peer, budget, weight_fn);
+        if let Some(rc) = bounded_step(
+            result_buf,
+            unbounded,
+            &mut budget,
+            delta.encode_to_vec(),
+            complete,
+        ) {
+            return rc;
+        }
+    }
+}
+
+#[cfg(feature = "sync-slice")]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn parse_buckets(depth: u8, count: usize, raw: &[u8]) -> Result<(Vec<u16>, usize), i32> {
+    if depth == 0 || depth > delta_crdt::MAX_MERKLE_DEPTH {
+        return Err(ERR_INVALID_INPUT);
+    }
+    let max_b = 1u16 << depth;
+    let byte_len = count.checked_mul(2).ok_or(ERR_INVALID_INPUT)?;
+    if count == 0 || count > usize::from(max_b) || byte_len > raw.len() {
+        return Err(ERR_INVALID_INPUT);
+    }
+    let mut buckets = Vec::with_capacity(count);
+    let mut prev: Option<u16> = None;
+    for chunk in raw[..byte_len].chunks_exact(2) {
+        let b = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if b >= max_b {
+            return Err(ERR_INVALID_INPUT);
+        }
+        if let Some(p) = prev {
+            if b <= p {
+                return Err(ERR_INVALID_INPUT);
+            }
+        }
+        prev = Some(b);
+        buckets.push(b);
+    }
+    Ok((buckets, byte_len))
+}
+
+#[cfg(feature = "sync-slice")]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn parse_delta_slice_input(input: &[u8]) -> Result<(u8, Vec<u16>, &[u8]), i32> {
+    if input.len() < 3 {
+        return Err(ERR_INVALID_INPUT);
+    }
+    let depth = input[0];
+    let count = usize::from(u16::from_le_bytes([input[1], input[2]]));
+    let (buckets, used) = parse_buckets(depth, count, &input[3..])?;
+    Ok((depth, buckets, &input[3 + used..]))
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn encode_dot_map_body(
+    kind: DotMapKind,
+    map: &ByteMap,
+    w: &mut WireWriter,
+) -> Result<(), WireError> {
+    #[cfg(feature = "doc")]
+    if kind == DotMapKind::LwwMap {
+        return map.encode_body(w);
+    }
+    map.context().encode_body(w)?;
     if kind == DotMapKind::MvReg {
         let vals = map.concurrent_values(&[][..]);
         w.write_usize(vals.len())?;
@@ -346,6 +527,13 @@ fn encode_dot_map(kind: DotMapKind, map: &ByteMap) -> Result<Vec<u8>, WireError>
             }
         }
     }
+    Ok(())
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn encode_dot_map(kind: DotMapKind, map: &ByteMap) -> Result<Vec<u8>, WireError> {
+    let mut w = WireWriter::begin(kind.wire_tag())?;
+    encode_dot_map_body(kind, map, &mut w)?;
     Ok(w.into_bytes())
 }
 
@@ -407,17 +595,6 @@ fn unpack_handle(handle: u32) -> Result<(u32, usize), i32> {
     Ok((generation, (handle & ((1 << SLOT_BITS) - 1)) as usize))
 }
 
-/// Returns `true` when the heap can absorb `input_len` bytes of worst-case
-/// decode expansion, `extra` bytes of call-specific scratch, and
-/// `live_halves / 2` times everything currently live.
-///
-/// Merges and other growing calls use `3x` the live heap (a growing `Vec`
-/// briefly holds its old and doubled buffers, and merges / rebuilds allocate
-/// state-sized scratch); local inserts use `4x`. Reads, exports, bounded
-/// `delta_since` and shrinking edits use `1.5x`, so a document that reached
-/// a growth limit can still be read, exported, synced out in chunks, edited
-/// down and freed: the largest state a single permitted growing call can
-/// leave behind (about 35 MiB) still passes the `1.5x` check.
 fn within_budget(input_scratch: usize, live_halves: usize, extra: usize) -> bool {
     let in_use = heap_in_use();
     (in_use / 2)
@@ -430,9 +607,12 @@ fn within_budget(input_scratch: usize, live_halves: usize, extra: usize) -> bool
 /// Largest staged input `op` accepts, and its heap cost per input byte.
 const fn op_input_limits(op: u32) -> (usize, usize) {
     match op {
-        OP_DELTA_SINCE | OP_STABILITY_OBSERVE => (MAX_STAGED_INPUT_BYTES, CONTEXT_EXPANSION),
-        OP_FUGUE_INSERT_TEXT => (MAX_LOCAL_INPUT_BYTES, TEXT_INSERT_EXPANSION),
-        OP_AWORSET_INSERT | OP_MVREG_WRITE | OP_LWWMAP_PUT => {
+        OP_DELTA_SINCE
+        | OP_DELTA_SINCE_BUCKETS
+        | OP_STABILITY_OBSERVE
+        | OP_DOC_STABILITY_OBSERVE => (MAX_STAGED_INPUT_BYTES, CONTEXT_EXPANSION),
+        OP_FUGUE_INSERT_TEXT | OP_DOC_TEXT_INSERT => (MAX_LOCAL_INPUT_BYTES, TEXT_INSERT_EXPANSION),
+        OP_AWORSET_INSERT | OP_MVREG_WRITE | OP_LWWMAP_PUT | OP_DOC_PUT_LWW | OP_DOC_SET_INSERT => {
             (MAX_LOCAL_INPUT_BYTES, DECODE_EXPANSION)
         }
         _ => (MAX_WASM_INPUT_BYTES, DECODE_EXPANSION),
@@ -440,15 +620,15 @@ const fn op_input_limits(op: u32) -> (usize, usize) {
 }
 
 /// Live-heap multiplier (in halves) required by `op`; `0` means exempt.
-/// A bounded `delta_since` (`arg1 > 0`) only copies one chunk, so it is a
-/// read; an unbounded one may copy the whole state.
 const fn op_live_halves(op: u32, arg1: u32) -> usize {
     match op {
-        OP_DELTA_SINCE if arg1 > 0 => 3,
-        OP_FREE | OP_LEN | OP_TOMBSTONE_COUNT | OP_FUGUE_NODE_COUNT => 0,
+        OP_DELTA_SINCE | OP_DELTA_SINCE_BUCKETS if arg1 > 0 => 3,
+        OP_CAPABILITIES | OP_FREE | OP_LEN | OP_TOMBSTONE_COUNT | OP_FUGUE_NODE_COUNT => 0,
         OP_CREATE
         | OP_ENCODE
         | OP_DIGEST
+        | OP_MERKLE_DIGEST
+        | OP_DIGEST_BUCKETS
         | OP_AWORSET_REMOVE
         | OP_AWORSET_CONTAINS
         | OP_AWORSET_ELEMENTS
@@ -461,16 +641,44 @@ const fn op_live_halves(op: u32, arg1: u32) -> usize {
         | OP_FUGUE_TO_TEXT
         | OP_FUGUE_STABILITY_REPORT
         | OP_STABILITY_CREATE
-        | OP_STABILITY_OBSERVE => 3,
-        // GC needs about half the state as scratch and then shrinks it.
-        OP_FUGUE_COMPACT_TOMBSTONES => 4,
-        // Local edits stop one notch earlier than remote merges, so any
-        // document built locally can still be received, chunk by chunk, by
-        // a fresh peer under the merge rule.
+        | OP_STABILITY_OBSERVE
+        | OP_DOC_STABILITY_CREATE
+        | OP_DOC_STABILITY_OBSERVE
+        | OP_DOC_GET_LWW
+        | OP_DOC_SET_REMOVE
+        | OP_DOC_SET_ELEMENTS
+        | OP_DOC_TEXT_DELETE
+        | OP_DOC_TEXT_STRING
+        | OP_DOC_REMOVE_PATH
+        | OP_DOC_LIVE_KEYS
+        | OP_DOC_STABILITY_REPORT
+        | OP_SNAPSHOT_ENCODE
+        | OP_DELTALOG_INIT
+        | OP_DELTALOG_APPEND => 3,
+        OP_FUGUE_COMPACT_TOMBSTONES | OP_DOC_COMPACT => 4,
         OP_AWORSET_INSERT | OP_MVREG_WRITE | OP_LWWMAP_PUT | OP_FUGUE_INSERT_CHAR
-        | OP_FUGUE_INSERT_TEXT => 8,
+        | OP_FUGUE_INSERT_TEXT | OP_DOC_PUT_LWW | OP_DOC_SET_INSERT | OP_DOC_TEXT_INSERT => 8,
         _ => 6,
     }
+}
+
+const fn is_unsupported_op(op: u32, arg0: u32) -> bool {
+    if !cfg!(feature = "sync-slice") && (op == OP_DIGEST_BUCKETS || op == OP_DELTA_SINCE_BUCKETS) {
+        return true;
+    }
+    if !cfg!(feature = "doc")
+        && ((op == OP_CREATE && arg0 == KIND_DOCMAP)
+            || op == OP_DOC_STABILITY_CREATE
+            || op == OP_DOC_STABILITY_OBSERVE
+            || (op >= OP_DOC_PUT_LWW && op <= OP_DOC_COMPACT))
+    {
+        return true;
+    }
+    if !cfg!(feature = "storage") && (op >= OP_SNAPSHOT_ENCODE && op <= OP_DELTALOG_REPLAY_SEGMENT)
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -564,6 +772,26 @@ fn map_fugue_err(err: FugueError) -> i32 {
     }
 }
 
+#[cfg(feature = "doc")]
+fn map_doc_err(err: DocError) -> i32 {
+    match err {
+        DocError::KeyTooLarge | DocError::ValueTooLarge => ERR_RESOURCE_LIMIT,
+        DocError::Context(c) => map_ctx_err(c),
+        DocError::Fugue(f) => map_fugue_err(f),
+        _ => ERR_INVALID_INPUT,
+    }
+}
+
+#[cfg(feature = "storage")]
+fn map_storage_err(err: StorageError) -> i32 {
+    match err {
+        StorageError::SizeLimitExceeded { .. } | StorageError::RecordLimitExceeded { .. } => {
+            ERR_RESOURCE_LIMIT
+        }
+        _ => ERR_WIRE_DECODE,
+    }
+}
+
 fn write_u32_le(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
@@ -603,8 +831,6 @@ fn encode_dot_map_digest(map: &ByteMap) -> Result<Vec<u8>, WireError> {
     encode_contexts(WireTag::CausalDigest, None, &[map.context(), &live])
 }
 
-/// Byte budget of one `delta_since` chunk from `arg1` (`0` = unlimited),
-/// clamped so a chunk always fits a peer's [`MAX_WASM_INPUT_BYTES`] cap.
 fn chunk_bytes(arg1: u32) -> usize {
     if arg1 == 0 {
         usize::MAX
@@ -617,7 +843,353 @@ fn to_i32(n: usize) -> i32 {
     i32::try_from(n).unwrap_or(ERR_INVALID_INPUT)
 }
 
+#[cfg(feature = "doc")]
+fn read_staged_len_bytes(raw: &[u8]) -> Result<&[u8], i32> {
+    if raw.len() < 4 {
+        return Err(ERR_INVALID_INPUT);
+    }
+    let blen = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if 4 + blen != raw.len() {
+        return Err(ERR_INVALID_INPUT);
+    }
+    Ok(&raw[4..])
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn apply_or_validate_delta(entry: &mut Entry, bytes: &[u8], apply: bool) -> Result<(), i32> {
+    match entry {
+        Entry::DotMap(kind, map) => {
+            let d = decode_dot_map(*kind, bytes).map_err(|_| ERR_WIRE_DECODE)?;
+            if apply {
+                map.join(&d);
+            }
+            Ok(())
+        }
+        Entry::Fugue(fugue) => {
+            let d = Fugue::<char>::decode_from_slice(bytes).map_err(|_| ERR_WIRE_DECODE)?;
+            if apply {
+                fugue.join(&d);
+            }
+            Ok(())
+        }
+        #[cfg(feature = "doc")]
+        Entry::DocMap(doc) => {
+            let d = DocMap::decode_from_slice(bytes).map_err(|_| ERR_WIRE_DECODE)?;
+            if apply {
+                doc.join(&d);
+            }
+            Ok(())
+        }
+        _ => Err(ERR_INVALID_HANDLE),
+    }
+}
+
+#[allow(unused_mut)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn dispatch_delta_since(
+    entry: &Entry,
+    input_buf: &[u8],
+    result_buf: &mut Vec<u8>,
+    arg0: u32,
+    arg1: u32,
+    is_buckets: bool,
+) -> i32 {
+    let Ok(input) = slice_input(input_buf, arg0) else {
+        return ERR_INVALID_INPUT;
+    };
+    #[cfg(feature = "sync-slice")]
+    let (bucket_filter, digest_bytes) = if is_buckets {
+        let Ok((depth, buckets, slice_bytes)) = parse_delta_slice_input(input) else {
+            return ERR_INVALID_INPUT;
+        };
+        (Some((depth, buckets)), slice_bytes)
+    } else {
+        (None, input)
+    };
+    #[cfg(not(feature = "sync-slice"))]
+    let digest_bytes = {
+        let _ = is_buckets;
+        input
+    };
+    match entry {
+        Entry::DotMap(kind, map) => {
+            let Ok(mut peer) = CausalDigest::decode_from_slice(digest_bytes) else {
+                return ERR_WIRE_DECODE;
+            };
+            #[cfg(feature = "sync-slice")]
+            if let Some((depth, buckets)) = bucket_filter {
+                if !peer.ctx.all_replicas_in_buckets(depth, &buckets)
+                    || !peer.live.all_replicas_in_buckets(depth, &buckets)
+                {
+                    return ERR_WIRE_DECODE;
+                }
+                peer = CausalDigest {
+                    ctx: map
+                        .context()
+                        .exclude_buckets(depth, &buckets)
+                        .union(&peer.ctx),
+                    live: map
+                        .live_context()
+                        .exclude_buckets(depth, &buckets)
+                        .union(&peer.live),
+                };
+            }
+            run_dotmap_bounded(*kind, map, &peer, arg1, result_buf)
+        }
+        Entry::Fugue(fugue) => {
+            let Ok(mut peer) = FugueDigest::decode_from_slice(digest_bytes) else {
+                return ERR_WIRE_DECODE;
+            };
+            #[cfg(feature = "sync-slice")]
+            if let Some((depth, buckets)) = bucket_filter {
+                if !Fugue::<char>::digest_all_replicas_in_buckets(&peer, depth, &buckets) {
+                    return ERR_WIRE_DECODE;
+                }
+                peer = Fugue::<char>::union_digests(
+                    &Fugue::<char>::exclude_digest_buckets(&fugue.digest(), depth, &buckets),
+                    &peer,
+                );
+            }
+            run_fugue_bounded(fugue, &peer, arg1, result_buf)
+        }
+        #[cfg(feature = "doc")]
+        Entry::DocMap(doc) => {
+            let Ok(mut peer) = DocDigest::decode_from_slice(digest_bytes) else {
+                return ERR_WIRE_DECODE;
+            };
+            #[cfg(feature = "sync-slice")]
+            if let Some((depth, buckets)) = bucket_filter {
+                if !DocMap::digest_all_replicas_in_buckets(&peer, depth, &buckets) {
+                    return ERR_WIRE_DECODE;
+                }
+                peer = doc.reconstruct_peer_digest(depth, &buckets, peer);
+            }
+            run_doc_bounded(doc, &peer, arg1, result_buf)
+        }
+        _ => ERR_INVALID_HANDLE,
+    }
+}
+
+#[allow(unused_variables)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn dispatch_sync_on_entry(
+    entry: &Entry,
+    input_buf: &[u8],
+    result_buf: &mut Vec<u8>,
+    op: u32,
+    arg0: u32,
+    arg1: u32,
+) -> i32 {
+    match op {
+        OP_ENCODE => {
+            let encoded = match entry {
+                Entry::DotMap(kind, map) => encode_dot_map(*kind, map),
+                Entry::Fugue(fugue) => fugue.encode_to_vec(),
+                #[cfg(feature = "doc")]
+                Entry::DocMap(doc) => doc.encode_to_vec(),
+                _ => return ERR_INVALID_HANDLE,
+            };
+            store_encoded(result_buf, encoded)
+        }
+        OP_DIGEST => {
+            let encoded = match entry {
+                Entry::DotMap(_, map) => encode_dot_map_digest(map),
+                Entry::Fugue(fugue) => fugue.digest().encode_to_vec(),
+                #[cfg(feature = "doc")]
+                Entry::DocMap(doc) => doc.encode_digest_to_vec(None),
+                _ => return ERR_INVALID_HANDLE,
+            };
+            store_encoded(result_buf, encoded)
+        }
+        OP_MERKLE_DIGEST => {
+            let Ok(depth) = u8::try_from(arg0) else {
+                return ERR_INVALID_INPUT;
+            };
+            let tree = match entry {
+                Entry::DotMap(kind, map) => {
+                    let live = map.live_context();
+                    ContextMerkle::from_contexts(kind.wire_tag(), depth, &[map.context(), &live])
+                }
+                Entry::Fugue(fugue) => fugue.merkle_tree(depth),
+                #[cfg(feature = "doc")]
+                Entry::DocMap(doc) => doc.merkle_tree(depth),
+                _ => return ERR_INVALID_HANDLE,
+            };
+            store_merkle(result_buf, tree)
+        }
+        #[cfg(feature = "sync-slice")]
+        OP_DIGEST_BUCKETS => {
+            let Ok(depth) = u8::try_from(arg0) else {
+                return ERR_INVALID_INPUT;
+            };
+            let Ok((buckets, _)) = parse_buckets(depth, arg1 as usize, input_buf) else {
+                return ERR_INVALID_INPUT;
+            };
+            let encoded = match entry {
+                Entry::DotMap(_, map) => {
+                    let ctx_f = map.context().filter_buckets(depth, &buckets);
+                    let live_f = map.live_context().filter_buckets(depth, &buckets);
+                    encode_contexts(WireTag::CausalDigest, None, &[&ctx_f, &live_f])
+                }
+                Entry::Fugue(fugue) => {
+                    Fugue::<char>::filter_digest_buckets(&fugue.digest(), depth, &buckets)
+                        .encode_to_vec()
+                }
+                #[cfg(feature = "doc")]
+                Entry::DocMap(doc) => doc.encode_digest_to_vec(Some((depth, &buckets))),
+                _ => return ERR_INVALID_HANDLE,
+            };
+            store_encoded(result_buf, encoded)
+        }
+        OP_DELTA_SINCE | OP_DELTA_SINCE_BUCKETS => dispatch_delta_since(
+            entry,
+            input_buf,
+            result_buf,
+            arg0,
+            arg1,
+            op == OP_DELTA_SINCE_BUCKETS,
+        ),
+        _ => ERR_INVALID_HANDLE,
+    }
+}
+
+#[cfg(feature = "storage")]
+fn store_replay_head(result_buf: &mut Vec<u8>, seq: u64, hash: [u8; 32], discarded: usize) {
+    result_buf.clear();
+    result_buf.reserve(44);
+    result_buf.extend_from_slice(&seq.to_le_bytes());
+    result_buf.extend_from_slice(&hash);
+    result_buf.extend_from_slice(&(discarded as u32).to_le_bytes());
+}
+
+#[cfg(feature = "storage")]
+fn entry_wire_tag(entry: &Entry) -> Result<WireTag, i32> {
+    match entry {
+        Entry::DotMap(kind, _) => Ok(kind.wire_tag()),
+        Entry::Fugue(_) => Ok(WireTag::Fugue),
+        #[cfg(feature = "doc")]
+        Entry::DocMap(_) => Ok(WireTag::DocMap),
+        _ => Err(ERR_INVALID_HANDLE),
+    }
+}
+
+#[cfg(feature = "storage")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn dispatch_storage_on_entry(
+    entry: &mut Entry,
+    input_buf: &[u8],
+    result_buf: &mut Vec<u8>,
+    op: u32,
+    arg0: u32,
+    arg1: u32,
+    val0: u64,
+) -> i32 {
+    let Ok(expected_tag) = entry_wire_tag(entry) else {
+        return ERR_INVALID_HANDLE;
+    };
+    match op {
+        OP_SNAPSHOT_ENCODE => {
+            let mut w = WireWriter::new();
+            let write_res = w
+                .write_raw_bytes(&[0u8; SNAPSHOT_HEADER_LEN])
+                .and_then(|()| w.write_header(expected_tag))
+                .and_then(|()| match entry {
+                    Entry::DotMap(kind, map) => encode_dot_map_body(*kind, map, &mut w),
+                    Entry::Fugue(fugue) => fugue.encode_body(&mut w),
+                    #[cfg(feature = "doc")]
+                    Entry::DocMap(doc) => doc.encode_body(&mut w),
+                    _ => Err(WireError::InvalidData),
+                });
+            let Ok(()) = write_res else {
+                result_buf.clear();
+                return ERR_WIRE_ENCODE;
+            };
+            if let Ok(bytes) = Snapshot::finalize_in_place(expected_tag, val0, w.into_bytes()) {
+                *result_buf = bytes;
+                OK
+            } else {
+                result_buf.clear();
+                ERR_WIRE_ENCODE
+            }
+        }
+        OP_SNAPSHOT_RESTORE => {
+            let Ok(input) = slice_input(input_buf, arg0) else {
+                return ERR_INVALID_INPUT;
+            };
+            let (tag, _, _, payload) = match Snapshot::verify_slice(input, &WASM_STORAGE_LIMITS) {
+                Ok(v) => v,
+                Err(e) => return map_storage_err(e),
+            };
+            if tag != expected_tag {
+                return ERR_WIRE_DECODE;
+            }
+            match apply_or_validate_delta(entry, payload, true) {
+                Ok(()) => OK,
+                Err(code) => code,
+            }
+        }
+        OP_DELTALOG_REPLAY | OP_DELTALOG_REPLAY_SEGMENT => {
+            let Ok(input) = slice_input(input_buf, arg0) else {
+                return ERR_INVALID_INPUT;
+            };
+            if arg1 > 1 {
+                return ERR_INVALID_INPUT;
+            }
+            let (prev_seq, prev_hash, seg_bytes) = if op == OP_DELTALOG_REPLAY {
+                let hdr = match DeltaLog::decode_header(input) {
+                    Ok(h) => h,
+                    Err(e) => return map_storage_err(e),
+                };
+                if hdr.payload_tag != expected_tag {
+                    return ERR_WIRE_DECODE;
+                }
+                (0u64, hdr.genesis_hash, &input[DELTA_LOG_HEADER_LEN..])
+            } else {
+                if input.len() < 32 {
+                    return ERR_INVALID_INPUT;
+                }
+                let mut h = [0u8; 32];
+                h.copy_from_slice(&input[..32]);
+                (val0, h, &input[32..])
+            };
+            let tolerant = arg1 == 1;
+            let mut final_head = (prev_seq, prev_hash);
+            let mut count = 0usize;
+            let mut discarded = 0usize;
+            for pass in 0..2u8 {
+                let apply = pass == 1;
+                let mut cur_head = (prev_seq, prev_hash);
+                let (c, d) = match DeltaLog::visit_segment(
+                    expected_tag,
+                    &mut cur_head,
+                    seg_bytes,
+                    &WASM_STORAGE_LIMITS,
+                    tolerant,
+                    &mut |_, _, delta_bytes| {
+                        apply_or_validate_delta(entry, delta_bytes, apply)
+                            .map_err(|_| StorageError::Wire(WireError::InvalidData))
+                    },
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return map_storage_err(e),
+                };
+                final_head = cur_head;
+                count = c;
+                discarded = d;
+                if count == 0 {
+                    break;
+                }
+            }
+            store_replay_head(result_buf, final_head.0, final_head.1, discarded);
+            to_i32(count)
+        }
+        _ => ERR_INVALID_HANDLE,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn dispatch_dotmap(
     kind: DotMapKind,
     map: &mut ByteMap,
@@ -630,49 +1202,6 @@ fn dispatch_dotmap(
     val1: u64,
 ) -> i32 {
     let delta_out: ByteMap = match op {
-        OP_ENCODE => return store_encoded(result_buf, encode_dot_map(kind, map)),
-        OP_APPLY_DELTA => {
-            let Ok(input) = slice_input(input_buf, arg0) else {
-                return ERR_INVALID_INPUT;
-            };
-            let Ok(delta) = decode_dot_map(kind, input) else {
-                return ERR_WIRE_DECODE;
-            };
-            map.join(&delta);
-            return OK;
-        }
-        OP_DIGEST => return store_encoded(result_buf, encode_dot_map_digest(map)),
-        OP_DELTA_SINCE => {
-            let Ok(input) = slice_input(input_buf, arg0) else {
-                return ERR_INVALID_INPUT;
-            };
-            let Ok(peer) = CausalDigest::decode_from_slice(input) else {
-                return ERR_WIRE_DECODE;
-            };
-            let unbounded = arg1 == 0;
-            let mut budget = chunk_bytes(arg1);
-            // Weights are worst-case estimates; still verify the encoded size
-            // and halve the budget until the chunk fits a peer's input cap.
-            loop {
-                let (delta, complete) = map.delta_since_bounded(&peer, budget, |k, lv| {
-                    k.len() + lv.value.len() + WIRE_ITEM_OVERHEAD
-                });
-                let encoded = encode_dot_map(kind, &delta);
-                let fits = encoded
-                    .as_ref()
-                    .is_ok_and(|b| b.len() <= MAX_WASM_INPUT_BYTES);
-                if unbounded || fits {
-                    let code = store_encoded(result_buf, encoded);
-                    return if code == OK && !complete { 1 } else { code };
-                }
-                if budget <= MIN_CHUNK_BYTES {
-                    // Never hand out a chunk the peer would refuse.
-                    result_buf.clear();
-                    return ERR_RESOURCE_LIMIT;
-                }
-                budget /= 2;
-            }
-        }
         OP_LEN => {
             let count = if kind == DotMapKind::MvReg {
                 map.concurrent_values(&[][..]).len()
@@ -805,6 +1334,8 @@ fn write_dotmap_list_inner(
     }
 }
 
+#[allow(clippy::too_many_lines)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn dispatch_fugue(
     fugue: &mut Fugue<char>,
     input_buf: &[u8],
@@ -815,46 +1346,6 @@ fn dispatch_fugue(
     val0: u64,
 ) -> i32 {
     let delta_out: Fugue<char> = match op {
-        OP_ENCODE => return store_encoded(result_buf, fugue.encode_to_vec()),
-        OP_APPLY_DELTA => {
-            let Ok(input) = slice_input(input_buf, arg0) else {
-                return ERR_INVALID_INPUT;
-            };
-            let Ok(delta) = Fugue::<char>::decode_from_slice(input) else {
-                return ERR_WIRE_DECODE;
-            };
-            fugue.join(&delta);
-            return OK;
-        }
-        OP_DIGEST => return store_encoded(result_buf, fugue.digest().encode_to_vec()),
-        OP_DELTA_SINCE => {
-            let Ok(input) = slice_input(input_buf, arg0) else {
-                return ERR_INVALID_INPUT;
-            };
-            let Ok(peer) = FugueDigest::decode_from_slice(input) else {
-                return ERR_WIRE_DECODE;
-            };
-            let unbounded = arg1 == 0;
-            let mut budget = chunk_bytes(arg1);
-            loop {
-                let (delta, complete) =
-                    fugue.delta_since_bounded(&peer, budget, |_| FUGUE_NODE_WIRE_BYTES);
-                let encoded = delta.encode_to_vec();
-                let fits = encoded
-                    .as_ref()
-                    .is_ok_and(|b| b.len() <= MAX_WASM_INPUT_BYTES);
-                if unbounded || fits {
-                    let code = store_encoded(result_buf, encoded);
-                    return if code == OK && !complete { 1 } else { code };
-                }
-                if budget <= MIN_CHUNK_BYTES {
-                    // Never hand out a chunk the peer would refuse.
-                    result_buf.clear();
-                    return ERR_RESOURCE_LIMIT;
-                }
-                budget /= 2;
-            }
-        }
         OP_LEN => return to_i32(fugue.len()),
         OP_TOMBSTONE_COUNT => return to_i32(fugue.tombstone_count()),
         OP_FUGUE_INSERT_CHAR => {
@@ -898,6 +1389,143 @@ fn dispatch_fugue(
         _ => return ERR_INVALID_HANDLE,
     };
     store_encoded(result_buf, delta_out.encode_to_vec())
+}
+
+#[cfg(feature = "doc")]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn run_doc_bounded(doc: &DocMap, peer: &DocDigest, arg1: u32, result_buf: &mut Vec<u8>) -> i32 {
+    let unbounded = arg1 == 0;
+    let mut budget = chunk_bytes(arg1);
+    loop {
+        let (delta, complete) = doc.delta_since_bounded(peer, budget);
+        if let Some(rc) = bounded_step(
+            result_buf,
+            unbounded,
+            &mut budget,
+            delta.encode_to_vec(),
+            complete,
+        ) {
+            return rc;
+        }
+    }
+}
+
+#[cfg(feature = "doc")]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn dispatch_docmap(
+    doc: &mut DocMap,
+    input_buf: &[u8],
+    result_buf: &mut Vec<u8>,
+    op: u32,
+    arg0: u32,
+    arg1: u32,
+    val0: u64,
+    val1: u64,
+) -> i32 {
+    match op {
+        OP_LEN => return to_i32(doc.len()),
+        OP_TOMBSTONE_COUNT => return to_i32(doc.tombstone_count()),
+        OP_FUGUE_NODE_COUNT => return to_i32(doc.text_node_count()),
+        OP_DOC_LIVE_KEYS => {
+            if doc.write_live_keys_binary(result_buf).is_err() {
+                result_buf.clear();
+                return ERR_WIRE_ENCODE;
+            }
+            return OK;
+        }
+        OP_DOC_STABILITY_REPORT => {
+            return store_encoded(result_buf, doc.encode_stability_report_to_vec(val0));
+        }
+        _ => {}
+    }
+
+    // All remaining DocMap operations take a binary staged path prefix in `input_buf[..arg0]`.
+    let Ok(input) = slice_input(input_buf, arg0) else {
+        return ERR_INVALID_INPUT;
+    };
+    let (escaped, rest) = match escape_staged_path(input) {
+        Ok(v) => v,
+        Err(e) => return map_doc_err(e),
+    };
+    let delta_res = match op {
+        OP_DOC_GET_LWW => {
+            if !rest.is_empty() {
+                return ERR_INVALID_INPUT;
+            }
+            result_buf.clear();
+            return if let Some(val) = doc.get_lww_escaped(&escaped) {
+                result_buf.extend_from_slice(val);
+                1
+            } else {
+                0
+            };
+        }
+        OP_DOC_SET_ELEMENTS => {
+            if !rest.is_empty() {
+                return ERR_INVALID_INPUT;
+            }
+            if doc
+                .write_set_elements_escaped(&escaped, result_buf)
+                .is_err()
+            {
+                result_buf.clear();
+                return ERR_WIRE_ENCODE;
+            }
+            return OK;
+        }
+        OP_DOC_TEXT_STRING => {
+            if !rest.is_empty() {
+                return ERR_INVALID_INPUT;
+            }
+            return i32::from(doc.write_text_utf8_escaped(&escaped, result_buf));
+        }
+        OP_DOC_PUT_LWW => {
+            let Ok(val) = read_staged_len_bytes(rest) else {
+                return ERR_INVALID_INPUT;
+            };
+            doc.put_lww_escaped(val0, &escaped, val.to_vec(), val1)
+        }
+        OP_DOC_SET_INSERT | OP_DOC_SET_REMOVE => {
+            let Ok(elem_bytes) = read_staged_len_bytes(rest) else {
+                return ERR_INVALID_INPUT;
+            };
+            if !is_valid_utf8(elem_bytes) {
+                return ERR_INVALID_INPUT;
+            }
+            if op == OP_DOC_SET_INSERT {
+                doc.set_insert_escaped(val0, &escaped, elem_bytes)
+            } else {
+                doc.set_remove_escaped(&escaped, elem_bytes)
+            }
+        }
+        OP_DOC_TEXT_INSERT => {
+            let Ok(text_bytes) = read_staged_len_bytes(rest) else {
+                return ERR_INVALID_INPUT;
+            };
+            if !is_valid_utf8(text_bytes) {
+                return ERR_INVALID_INPUT;
+            }
+            doc.text_insert_escaped(val0, escaped, arg1 as usize, &decode_utf8_chars(text_bytes))
+        }
+        OP_DOC_TEXT_DELETE => {
+            if !rest.is_empty() {
+                return ERR_INVALID_INPUT;
+            }
+            doc.text_delete_escaped(escaped, arg1 as usize)
+        }
+        OP_DOC_REMOVE_PATH => {
+            if !rest.is_empty() {
+                return ERR_INVALID_INPUT;
+            }
+            Ok(doc.remove_path_escaped(&escaped))
+        }
+        _ => return ERR_INVALID_HANDLE,
+    };
+    match delta_res {
+        Ok(d) => store_encoded(result_buf, d.encode_to_vec()),
+        Err(e) => map_doc_err(e),
+    }
 }
 
 /// Resizes the Rust-owned input staging buffer to `len` bytes and returns its
@@ -951,8 +1579,8 @@ pub extern "C" fn wasm_last_error() -> i32 {
     state_lock::with_runtime(ERR_INSTANCE_POISONED, |rt| rt.last_error)
 }
 
-/// Unified re-entrancy-guarded C-ABI command dispatcher for all CRDT and
-/// stability-tracker operations.
+/// Unified re-entrancy-guarded C-ABI command dispatcher for all CRDT,
+/// stability-tracker, Merkle sync, and storage operations.
 #[allow(clippy::too_many_lines)]
 #[unsafe(no_mangle)]
 pub extern "C" fn crdt_call(
@@ -964,9 +1592,12 @@ pub extern "C" fn crdt_call(
     val1: u64,
 ) -> i32 {
     state_lock::with_runtime_i32(|rt| {
+        if is_unsupported_op(op, arg0) {
+            rt.input_buf.clear();
+            return ERR_UNSUPPORTED_FEATURE;
+        }
         let halves = op_live_halves(op, arg1);
-        // A bounded sync chunk's own work, and the input of a local edit.
-        let chunk_extra = if op == OP_DELTA_SINCE && arg1 > 0 {
+        let chunk_extra = if (op == OP_DELTA_SINCE || op == OP_DELTA_SINCE_BUCKETS) && arg1 > 0 {
             chunk_bytes(arg1).saturating_mul(CHUNK_EXPANSION)
         } else {
             0
@@ -981,13 +1612,97 @@ pub extern "C" fn crdt_call(
         } else {
             ERR_RESOURCE_LIMIT
         };
-        // Inputs are single-use; a stale length must not skew the next budget check.
         rt.input_buf.clear();
         code
     })
 }
 
+fn parse_peer_ids(input: &[u8], count: usize) -> Result<Vec<u64>, i32> {
+    let byte_len = count.checked_mul(8).ok_or(ERR_INVALID_INPUT)?;
+    if count == 0 || count > MAX_STABILITY_PEERS || byte_len > input.len() {
+        return Err(ERR_INVALID_INPUT);
+    }
+    Ok(input[..byte_len]
+        .chunks_exact(8)
+        .map(|chunk| {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(chunk);
+            u64::from_le_bytes(arr)
+        })
+        .collect())
+}
+
+#[cfg(feature = "storage")]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn dispatch_storage_stateless(
+    input_buf: &[u8],
+    result_buf: &mut Vec<u8>,
+    op: u32,
+    arg0: u32,
+    arg1: u32,
+    val0: u64,
+) -> i32 {
+    if op == OP_DELTALOG_INIT {
+        let Ok(raw_tag) = u8::try_from(arg0) else {
+            return ERR_INVALID_INPUT;
+        };
+        let Ok(tag) = WireTag::from_u8(raw_tag) else {
+            return ERR_INVALID_INPUT;
+        };
+        let mut base_digest = [0u8; 32];
+        if arg1 == 32 {
+            let Ok(slice) = slice_input(input_buf, 32) else {
+                return ERR_INVALID_INPUT;
+            };
+            base_digest.copy_from_slice(slice);
+        } else if arg1 != 0 {
+            return ERR_INVALID_INPUT;
+        }
+        match DeltaLog::encode_header(tag, val0, base_digest) {
+            Ok((hdr, h0)) => {
+                result_buf.clear();
+                result_buf.extend_from_slice(&hdr);
+                result_buf.extend_from_slice(&h0);
+                OK
+            }
+            Err(e) => map_storage_err(e),
+        }
+    } else {
+        let Ok(input) = slice_input(input_buf, arg0) else {
+            return ERR_INVALID_INPUT;
+        };
+        if input.len() < 41 {
+            return ERR_INVALID_INPUT;
+        }
+        let Ok(tag) = WireTag::from_u8(input[0]) else {
+            return ERR_INVALID_INPUT;
+        };
+        let prev_seq = u64::from_le_bytes([
+            input[1], input[2], input[3], input[4], input[5], input[6], input[7], input[8],
+        ]);
+        let mut prev_hash = [0u8; 32];
+        prev_hash.copy_from_slice(&input[9..41]);
+        match DeltaLog::encode_next_frame(
+            tag,
+            prev_seq,
+            prev_hash,
+            &input[41..],
+            &WASM_STORAGE_LIMITS,
+        ) {
+            Ok((new_seq, new_hash, frame)) => {
+                result_buf.clear();
+                result_buf.extend_from_slice(&new_seq.to_le_bytes());
+                result_buf.extend_from_slice(&new_hash);
+                result_buf.extend_from_slice(&frame);
+                OK
+            }
+            Err(e) => map_storage_err(e),
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn dispatch_call(
     rt: &mut Runtime,
     op: u32,
@@ -998,58 +1713,125 @@ fn dispatch_call(
     val1: u64,
 ) -> i32 {
     match op {
+        OP_CAPABILITIES => {
+            let mut caps = CAP_MERKLE;
+            if cfg!(feature = "sync-slice") {
+                caps |= CAP_SYNC_SLICE;
+            }
+            if cfg!(feature = "doc") {
+                caps |= CAP_DOC;
+            }
+            if cfg!(feature = "storage") {
+                caps |= CAP_STORAGE;
+            }
+            caps
+        }
         OP_CREATE => {
             let entry = match arg0 {
                 KIND_AWORSET => Entry::DotMap(DotMapKind::AwOrSet, ByteMap::new()),
                 KIND_MVREG => Entry::DotMap(DotMapKind::MvReg, ByteMap::new()),
                 KIND_LWWMAP => Entry::DotMap(DotMapKind::LwwMap, ByteMap::new()),
                 KIND_FUGUE => Entry::Fugue(Fugue::new()),
+                #[cfg(feature = "doc")]
+                KIND_DOCMAP => Entry::DocMap(DocMap::new()),
                 _ => return ERR_INVALID_INPUT,
             };
             rt.alloc_handle(entry)
         }
         OP_FREE => rt.free_handle(handle),
-        OP_STABILITY_CREATE => {
-            let count = arg0 as usize;
-            let Some(byte_len) = count.checked_mul(8) else {
+        OP_STABILITY_CREATE | OP_DOC_STABILITY_CREATE => {
+            let Ok(peers) = parse_peer_ids(&rt.input_buf, arg0 as usize) else {
                 return ERR_INVALID_INPUT;
             };
-            if count == 0 || count > MAX_STABILITY_PEERS || byte_len > rt.input_buf.len() {
-                return ERR_INVALID_INPUT;
-            }
-            let tracker =
-                StabilityTracker::new(rt.input_buf[..byte_len].chunks_exact(8).map(|chunk| {
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(chunk);
-                    u64::from_le_bytes(arr)
-                }));
-            rt.alloc_handle(Entry::Stability(tracker))
-        }
-        OP_FUGUE_COMPACT_TOMBSTONES => {
-            let (Ok((fg, fi)), Ok((tg, ti))) = (unpack_handle(handle), unpack_handle(arg0)) else {
-                return ERR_INVALID_HANDLE;
-            };
-            if fi == ti || fi >= rt.slots.len() || ti >= rt.slots.len() {
-                return ERR_INVALID_HANDLE;
-            }
-            let (lo, hi) = if fi < ti { (fi, ti) } else { (ti, fi) };
-            let (left, right) = rt.slots.split_at_mut(hi);
-            let (f_slot, t_slot) = if fi < ti {
-                (&mut left[lo], &right[0])
+            let entry = if op == OP_STABILITY_CREATE {
+                Entry::Stability(StabilityTracker::new(peers))
             } else {
-                (&mut right[0], &left[lo])
+                #[cfg(feature = "doc")]
+                {
+                    Entry::DocStability(DocStabilityTracker::new(peers))
+                }
+                #[cfg(not(feature = "doc"))]
+                {
+                    return ERR_UNSUPPORTED_FEATURE;
+                }
             };
-            if f_slot.generation != fg || t_slot.generation != tg {
-                return ERR_INVALID_HANDLE;
+            rt.alloc_handle(entry)
+        }
+        #[cfg(feature = "doc")]
+        OP_DOC_STABILITY_OBSERVE => {
+            let Ok(input) = slice_input(&rt.input_buf, arg0) else {
+                return ERR_INVALID_INPUT;
+            };
+            let Ok(report) = DocStabilityReport::decode_from_slice(input) else {
+                return ERR_WIRE_DECODE;
+            };
+            match two_slots_mut(&mut rt.slots, handle, arg1) {
+                Ok((Entry::DocStability(tracker), Entry::DocMap(local_doc))) => {
+                    i32::from(tracker.observe_from(val0, &report, local_doc))
+                }
+                Ok(_) => ERR_INVALID_HANDLE,
+                Err(code) => code,
             }
-            let encoded = match (&mut f_slot.entry, &t_slot.entry) {
-                (Some(Entry::Fugue(fugue)), Some(Entry::Stability(tracker))) => {
+        }
+        OP_FUGUE_COMPACT_TOMBSTONES | OP_DOC_COMPACT => {
+            let encoded = match two_slots_mut(&mut rt.slots, handle, arg0) {
+                Ok((Entry::Fugue(fugue), Entry::Stability(tracker)))
+                    if op == OP_FUGUE_COMPACT_TOMBSTONES =>
+                {
                     fugue.compact_tombstones(tracker).encode_to_vec()
                 }
-                _ => return ERR_INVALID_HANDLE,
+                #[cfg(feature = "doc")]
+                Ok((Entry::DocMap(doc), Entry::DocStability(tracker))) if op == OP_DOC_COMPACT => {
+                    doc.compact_tombstones(tracker).encode_to_vec()
+                }
+                Ok(_) => return ERR_INVALID_HANDLE,
+                Err(code) => return code,
             };
             store_encoded(&mut rt.result_buf, encoded)
         }
+        #[cfg(feature = "storage")]
+        OP_DELTALOG_INIT | OP_DELTALOG_APPEND => {
+            dispatch_storage_stateless(&rt.input_buf, &mut rt.result_buf, op, arg0, arg1, val0)
+        }
+        OP_APPLY_DELTA => {
+            let Ok(input) = slice_input(&rt.input_buf, arg0) else {
+                return ERR_INVALID_INPUT;
+            };
+            match slot_get_mut(&mut rt.slots, handle) {
+                Ok(entry) => match apply_or_validate_delta(entry, input, true) {
+                    Ok(()) => OK,
+                    Err(code) => code,
+                },
+                Err(code) => code,
+            }
+        }
+        OP_ENCODE
+        | OP_DIGEST
+        | OP_DELTA_SINCE
+        | OP_MERKLE_DIGEST
+        | OP_DIGEST_BUCKETS
+        | OP_DELTA_SINCE_BUCKETS => match slot_get_mut(&mut rt.slots, handle) {
+            Ok(entry) => {
+                dispatch_sync_on_entry(entry, &rt.input_buf, &mut rt.result_buf, op, arg0, arg1)
+            }
+            Err(code) => code,
+        },
+        #[cfg(feature = "storage")]
+        OP_SNAPSHOT_ENCODE
+        | OP_SNAPSHOT_RESTORE
+        | OP_DELTALOG_REPLAY
+        | OP_DELTALOG_REPLAY_SEGMENT => match slot_get_mut(&mut rt.slots, handle) {
+            Ok(entry) => dispatch_storage_on_entry(
+                entry,
+                &rt.input_buf,
+                &mut rt.result_buf,
+                op,
+                arg0,
+                arg1,
+                val0,
+            ),
+            Err(code) => code,
+        },
         _ => match slot_get_mut(&mut rt.slots, handle) {
             Ok(Entry::DotMap(kind, map)) => dispatch_dotmap(
                 *kind,
@@ -1071,6 +1853,17 @@ fn dispatch_call(
                 arg1,
                 val0,
             ),
+            #[cfg(feature = "doc")]
+            Ok(Entry::DocMap(doc)) => dispatch_docmap(
+                doc,
+                &rt.input_buf,
+                &mut rt.result_buf,
+                op,
+                arg0,
+                arg1,
+                val0,
+                val1,
+            ),
             Ok(Entry::Stability(tracker)) => match op {
                 OP_LEN => to_i32(tracker.peer_count()),
                 OP_STABILITY_OBSERVE => {
@@ -1080,9 +1873,13 @@ fn dispatch_call(
                     let Ok(report) = StabilityReport::decode_from_slice(input) else {
                         return ERR_WIRE_DECODE;
                     };
-                    // `val0` carries the authenticated sender replica.
                     i32::from(tracker.observe_from(val0, &report))
                 }
+                _ => ERR_INVALID_HANDLE,
+            },
+            #[cfg(feature = "doc")]
+            Ok(Entry::DocStability(tracker)) => match op {
+                OP_LEN => to_i32(tracker.peer_count()),
                 _ => ERR_INVALID_HANDLE,
             },
             Err(code) => code,
@@ -1094,8 +1891,6 @@ fn dispatch_call(
 mod tests {
     use super::*;
 
-    /// The host runtime is one process-wide instance; tests that drive it
-    /// must not interleave (they read `last_error` across calls).
     static RUNTIME_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -1109,8 +1904,6 @@ mod tests {
         let first = first as u32;
         let (_, first_slot) = unpack_handle(first).unwrap();
         assert_eq!(crdt_call(OP_FREE, first, 0, 0, 0, 0), OK);
-        // Cycle the same slot through every generation (the old 15-bit
-        // counter wrapped after 32,767 cycles and revived `first`).
         let mut last_on_slot = first;
         for _ in 0..=MAX_GENERATION {
             let h = crdt_call(OP_CREATE, 0, KIND_LWWMAP, 0, 0, 0) as u32;
@@ -1121,7 +1914,6 @@ mod tests {
             }
             assert_eq!(crdt_call(OP_FREE, h, 0, 0, 0, 0), OK);
         }
-        // The exhausted slot is retired; new handles land elsewhere.
         let h = crdt_call(OP_CREATE, 0, KIND_FUGUE, 0, 0, 0) as u32;
         assert_ne!(unpack_handle(h).unwrap().1, first_slot);
         assert_eq!(
@@ -1138,7 +1930,6 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(wasm_input_prepare((MAX_STAGED_INPUT_BYTES + 1) as u32), 0);
         assert_eq!(wasm_last_error(), ERR_RESOURCE_LIMIT);
-        // A digest-sized input stages, but no delta may be that large.
         let h = crdt_call(OP_CREATE, 0, KIND_FUGUE, 0, 0, 0);
         assert!(h > 0);
         let h = u32::try_from(h).unwrap();
@@ -1157,20 +1948,20 @@ mod tests {
             b"",
             b"hello world",
             "café 🚀 日本語".as_bytes(),
-            &[0xC0, 0xAF],             // overlong 2-byte '/'
-            &[0xC1, 0xBF],             // overlong 2-byte
-            &[0xE0, 0x80, 0xAF],       // overlong 3-byte
-            &[0xED, 0xA0, 0x80],       // UTF-16 high surrogate U+D800
-            &[0xED, 0xBF, 0xBF],       // UTF-16 low surrogate U+DFFF
-            &[0xF0, 0x80, 0x80, 0x80], // overlong 4-byte
-            &[0xF4, 0x90, 0x80, 0x80], // > U+10FFFF
-            &[0x80],                   // stray continuation
-            &[0xC2],                   // truncated 2-byte
-            &[0xE2, 0x82],             // truncated 3-byte
-            &[0xF0, 0x9F, 0x98],       // truncated 4-byte
-            &[0xF4, 0x8F, 0xBF, 0xBF], // U+10FFFF (valid max scalar)
-            &[0xED, 0x9F, 0xBF],       // U+D7FF (valid just before surrogates)
-            &[0xEE, 0x80, 0x80],       // U+E000 (valid just after surrogates)
+            &[0xC0, 0xAF],
+            &[0xC1, 0xBF],
+            &[0xE0, 0x80, 0xAF],
+            &[0xED, 0xA0, 0x80],
+            &[0xED, 0xBF, 0xBF],
+            &[0xF0, 0x80, 0x80, 0x80],
+            &[0xF4, 0x90, 0x80, 0x80],
+            &[0x80],
+            &[0xC2],
+            &[0xE2, 0x82],
+            &[0xF0, 0x9F, 0x98],
+            &[0xF4, 0x8F, 0xBF, 0xBF],
+            &[0xED, 0x9F, 0xBF],
+            &[0xEE, 0x80, 0x80],
         ];
         for &bytes in cases {
             assert_eq!(
@@ -1179,5 +1970,406 @@ mod tests {
                 "mismatch for {bytes:?}"
             );
         }
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+        }
+        out
+    }
+
+    fn stage_bytes(bytes: &[u8]) -> u32 {
+        let ptr = wasm_input_prepare(u32::try_from(bytes.len()).unwrap());
+        if !bytes.is_empty() {
+            assert_ne!(ptr, 0);
+            state_lock::with_runtime((), |rt| {
+                rt.input_buf[..bytes.len()].copy_from_slice(bytes);
+            });
+        }
+        u32::try_from(bytes.len()).unwrap()
+    }
+
+    fn read_result() -> Vec<u8> {
+        state_lock::with_runtime(Vec::new(), |rt| rt.result_buf.clone())
+    }
+
+    #[test]
+    fn capabilities_and_feature_gating_are_fail_closed_and_budget_exempt() {
+        let _serial = RUNTIME_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(op_live_halves(OP_CAPABILITIES, 0), 0);
+        let caps = crdt_call(OP_CAPABILITIES, 0, 0, 0, 0, 0);
+        assert_ne!(caps & CAP_MERKLE, 0);
+        assert_eq!((caps & CAP_SYNC_SLICE) != 0, cfg!(feature = "sync-slice"));
+        assert_eq!((caps & CAP_DOC) != 0, cfg!(feature = "doc"));
+        assert_eq!((caps & CAP_STORAGE) != 0, cfg!(feature = "storage"));
+
+        if !cfg!(feature = "doc") {
+            assert_eq!(
+                crdt_call(OP_CREATE, 0, KIND_DOCMAP, 0, 0, 0),
+                ERR_UNSUPPORTED_FEATURE
+            );
+            assert_eq!(
+                crdt_call(OP_DOC_STABILITY_CREATE, 0, 1, 0, 0, 0),
+                ERR_UNSUPPORTED_FEATURE
+            );
+        }
+        if !cfg!(feature = "storage") {
+            assert_eq!(
+                crdt_call(OP_SNAPSHOT_ENCODE, 0, 0, 0, 0, 0),
+                ERR_UNSUPPORTED_FEATURE
+            );
+            assert_eq!(
+                crdt_call(OP_DELTALOG_REPLAY_SEGMENT, 0, 0, 0, 0, 0),
+                ERR_UNSUPPORTED_FEATURE
+            );
+        }
+        if !cfg!(feature = "sync-slice") {
+            assert_eq!(
+                crdt_call(OP_DIGEST_BUCKETS, 0, 4, 1, 0, 0),
+                ERR_UNSUPPORTED_FEATURE
+            );
+            assert_eq!(
+                crdt_call(OP_DELTA_SINCE_BUCKETS, 0, 0, 0, 0, 0),
+                ERR_UNSUPPORTED_FEATURE
+            );
+        }
+    }
+
+    #[test]
+    fn merkle_digest_matches_native_level_order_tree() {
+        let _serial = RUNTIME_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h = u32::try_from(crdt_call(OP_CREATE, 0, KIND_AWORSET, 0, 0, 0)).unwrap();
+        let mut native = delta_crdt::AwOrSet::<String>::new();
+        for (r, item) in [(1u64, "a"), (2, "b"), (7, "c")] {
+            let _ = native.insert(r, item.to_string()).unwrap();
+            let len = stage_bytes(item.as_bytes());
+            assert_eq!(crdt_call(OP_AWORSET_INSERT, h, len, 0, r, 0), OK);
+        }
+        assert_eq!(crdt_call(OP_MERKLE_DIGEST, h, 4, 0, 0, 0), OK);
+        let raw = read_result();
+        let expected = native.merkle_tree(4).unwrap();
+        assert_eq!(raw[0], 4);
+        let count = usize::from(u16::from_le_bytes([raw[1], raw[2]]));
+        assert_eq!(count, expected.nodes().len());
+        assert_eq!(raw.len(), 3 + count * 32);
+        for (i, node) in expected.nodes().iter().enumerate() {
+            assert_eq!(&raw[3 + i * 32..3 + (i + 1) * 32], node);
+        }
+        assert_eq!(crdt_call(OP_FREE, h, 0, 0, 0, 0), OK);
+    }
+
+    #[test]
+    fn delta_since_buckets_matches_delta_since_budget_limits() {
+        assert_eq!(
+            op_input_limits(OP_DELTA_SINCE_BUCKETS),
+            op_input_limits(OP_DELTA_SINCE)
+        );
+        assert_eq!(op_live_halves(OP_DELTA_SINCE_BUCKETS, 1024), 3);
+        assert_eq!(op_live_halves(OP_DELTA_SINCE_BUCKETS, 0), 6);
+        assert_eq!(op_live_halves(OP_SNAPSHOT_ENCODE, 0), 3);
+        assert_eq!(op_live_halves(OP_DOC_COMPACT, 0), 4);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn canonical_v02_wire_vectors_and_same_dot_reference_vectors() {
+        use delta_crdt::{
+            AwOrSet, DeltaLog, DocMap, MvRegister, Snapshot, StorageLimits, SyncFrame,
+        };
+
+        // 1. Canonical v0.2 wire vectors shared with TypeScript SDK tests.
+        let mut doc = DocMap::new();
+        let _ = doc.put_lww(1, &["meta", "k"], b"v".to_vec(), 7).unwrap();
+        let _ = doc.set_insert(1, &["tags"], "ok").unwrap();
+        let _ = doc.text_insert(1, &["body"], 0, 'A').unwrap();
+        let doc_wire = doc.encode_to_vec().unwrap();
+        assert_eq!(
+            to_hex(&doc_wire),
+            "44435244010a0101010102020a6d65746100016b00000101010107017609746167730000026f6b0101020000010104626f647901010101010000000101010001000141"
+        );
+
+        let doc_rep = doc.stability_report(1);
+        let doc_rep_wire = doc_rep.encode_to_vec().unwrap();
+        assert_eq!(
+            to_hex(&doc_rep_wire),
+            "44435244010c01010104626f6479010101010100"
+        );
+
+        let hello = SyncFrame::Hello {
+            target: WireTag::DocMap,
+            depth: 4,
+            root_hash: [0x11; 32],
+            max_chunk_bytes: 512 * 1024,
+        };
+        assert_eq!(
+            to_hex(&hello.encode_to_vec().unwrap()),
+            "444352440109010a041111111111111111111111111111111111111111111111111111111111111111808020"
+        );
+
+        let insync = SyncFrame::InSync {
+            target: WireTag::DocMap,
+            root_hash: [0x22; 32],
+        };
+        assert_eq!(
+            to_hex(&insync.encode_to_vec().unwrap()),
+            "444352440109020a2222222222222222222222222222222222222222222222222222222222222222"
+        );
+
+        let snap = Snapshot::capture(1, &doc).unwrap();
+        let snap_wire = snap.encode_to_vec().unwrap();
+        assert_eq!(snap_wire, Snapshot::encode_in_place(1, &doc).unwrap());
+        assert_eq!(snap_wire[5], WireTag::Snapshot as u8);
+        assert_eq!(snap_wire[6], WireTag::DocMap as u8);
+        assert_eq!(to_hex(&snap.digest()), to_hex(&snap_wire[15..47]));
+
+        let mut dlog = DeltaLog::from_snapshot(&snap);
+        let d_next = doc.text_insert(1, &["body"], 1, 'B').unwrap();
+        let _ = dlog
+            .append_delta(&d_next, &StorageLimits::default())
+            .unwrap();
+        let dlog_wire = dlog.encode_to_vec().unwrap();
+        assert_eq!(dlog_wire[5], WireTag::DeltaLog as u8);
+        assert_eq!(dlog_wire[6], WireTag::DocMap as u8);
+
+        // 2. Adversarial same-dot collision reference vectors for native-vs-WASM differential parity.
+        let mut aw_a = AwOrSet::<String>::new();
+        let _ = aw_a.insert(1, "alpha".to_string()).unwrap();
+        let mut aw_b = AwOrSet::<String>::new();
+        let _ = aw_b.insert(1, "beta".to_string()).unwrap();
+        assert_eq!(aw_a.merged(&aw_b), aw_b.merged(&aw_a));
+        assert_eq!(
+            to_hex(&aw_a.merged(&aw_b).encode_to_vec().unwrap()),
+            "444352440102010101010100"
+        );
+
+        let mut mv_a = MvRegister::<String>::new();
+        let _ = mv_a.write(1, "alpha".to_string()).unwrap();
+        let mut mv_b = MvRegister::<String>::new();
+        let _ = mv_b.write(1, "beta".to_string()).unwrap();
+        assert_eq!(mv_a.merged(&mv_b), mv_b.merged(&mv_a));
+        assert_eq!(
+            to_hex(&mv_a.merged(&mv_b).encode_to_vec().unwrap()),
+            "44435244010301010101010101010462657461"
+        );
+
+        let mut lw_a = LwwMap::<String, String>::new();
+        let _ = lw_a
+            .put(1, "k".to_string(), "alpha".to_string(), 10)
+            .unwrap();
+        let mut lw_b = LwwMap::<String, String>::new();
+        let _ = lw_b
+            .put(1, "k".to_string(), "beta".to_string(), 10)
+            .unwrap();
+        assert_eq!(lw_a.merged(&lw_b), lw_b.merged(&lw_a));
+        assert_eq!(
+            to_hex(&lw_a.merged(&lw_b).encode_to_vec().unwrap()),
+            "444352440104010101010101016b0101010a0462657461"
+        );
+
+        let mut fg_a = Fugue::<char>::new();
+        let _ = fg_a.insert(1, 0, 'A').unwrap();
+        let mut fg_b = Fugue::<char>::new();
+        let _ = fg_b.insert(1, 0, 'B').unwrap();
+        assert_eq!(fg_a.merged(&fg_b), fg_b.merged(&fg_a));
+        assert_eq!(
+            to_hex(&fg_a.merged(&fg_b).encode_to_vec().unwrap()),
+            "44435244010501010101010000000101010001000142"
+        );
+
+        let mut dm_a = DocMap::new();
+        let _ = dm_a.put_lww(1, &["k"], b"alpha".to_vec(), 10).unwrap();
+        let _ = dm_a.text_insert(1, &["t"], 0, 'A').unwrap();
+        let mut dm_b = DocMap::new();
+        let _ = dm_b.put_lww(1, &["k"], b"beta".to_vec(), 10).unwrap();
+        let _ = dm_b.text_insert(1, &["t"], 0, 'B').unwrap();
+        assert_eq!(dm_a.merged(&dm_b), dm_b.merged(&dm_a));
+        assert_eq!(
+            to_hex(&dm_a.merged(&dm_b).encode_to_vec().unwrap()),
+            "44435244010a010101010101046b0000010101010a04626574610101017401010101010000000101010001000142"
+        );
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn full_host_docmap_storage_and_sync_slice_roundtrip() {
+        let _serial = RUNTIME_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h1 = u32::try_from(crdt_call(OP_CREATE, 0, KIND_DOCMAP, 0, 0, 0)).unwrap();
+        let h2 = u32::try_from(crdt_call(OP_CREATE, 0, KIND_DOCMAP, 0, 0, 0)).unwrap();
+
+        // Stage ["meta", "k"] + len(1) + b"v"
+        let mut put_in = vec![2u8];
+        put_in.extend_from_slice(&4u32.to_le_bytes());
+        put_in.extend_from_slice(b"meta");
+        put_in.extend_from_slice(&1u32.to_le_bytes());
+        put_in.extend_from_slice(b"k");
+        put_in.extend_from_slice(&1u32.to_le_bytes());
+        put_in.extend_from_slice(b"v");
+        let len = stage_bytes(&put_in);
+        assert_eq!(crdt_call(OP_DOC_PUT_LWW, h1, len, 0, 1, 7), OK);
+        let d_put = read_result();
+
+        // Snapshot encode + restore into h2
+        assert_eq!(crdt_call(OP_SNAPSHOT_ENCODE, h1, 0, 0, 1, 0), OK);
+        let snap = read_result();
+        let slen = stage_bytes(&snap);
+        assert_eq!(crdt_call(OP_SNAPSHOT_RESTORE, h2, slen, 0, 0, 0), OK);
+
+        // DeltaLog init + append + header tag rejection + replay segment
+        assert_eq!(
+            crdt_call(
+                OP_DELTALOG_INIT,
+                0,
+                u32::from(WireTag::DocMap as u8),
+                0,
+                0,
+                0
+            ),
+            OK
+        );
+        let init_out = read_result();
+        assert_eq!(init_out.len(), DELTA_LOG_HEADER_LEN + 32);
+        let mut h0 = [0u8; 32];
+        h0.copy_from_slice(&init_out[DELTA_LOG_HEADER_LEN..]);
+
+        let mut app_in = Vec::new();
+        app_in.push(WireTag::DocMap as u8);
+        app_in.extend_from_slice(&0u64.to_le_bytes());
+        app_in.extend_from_slice(&h0);
+        app_in.extend_from_slice(&d_put);
+        let alen = stage_bytes(&app_in);
+        assert_eq!(crdt_call(OP_DELTALOG_APPEND, 0, alen, 0, 0, 0), OK);
+        let app_out = read_result();
+        let frame = &app_out[40..];
+
+        // Wrong payload tag inside OP_DELTALOG_APPEND must be rejected fail-closed.
+        let mut bad_app = Vec::new();
+        bad_app.push(WireTag::DocMap as u8);
+        bad_app.extend_from_slice(&0u64.to_le_bytes());
+        bad_app.extend_from_slice(&h0);
+        bad_app.extend_from_slice(b"DCRD\x01\x02\x00\x00");
+        let blen = stage_bytes(&bad_app);
+        assert_eq!(
+            crdt_call(OP_DELTALOG_APPEND, 0, blen, 0, 0, 0),
+            ERR_WIRE_DECODE
+        );
+
+        // Segment replay from (0, h0) into a fresh DocMap handle.
+        let h3 = u32::try_from(crdt_call(OP_CREATE, 0, KIND_DOCMAP, 0, 0, 0)).unwrap();
+        let mut seg_in = Vec::new();
+        seg_in.extend_from_slice(&h0);
+        seg_in.extend_from_slice(frame);
+        let rlen = stage_bytes(&seg_in);
+        assert_eq!(crdt_call(OP_DELTALOG_REPLAY_SEGMENT, h3, rlen, 0, 0, 0), 1);
+        assert_eq!(crdt_call(OP_ENCODE, h1, 0, 0, 0, 0), OK);
+        let enc1 = read_result();
+        assert_eq!(crdt_call(OP_ENCODE, h3, 0, 0, 0, 0), OK);
+        assert_eq!(read_result(), enc1);
+
+        assert_eq!(crdt_call(OP_FREE, h1, 0, 0, 0, 0), OK);
+        assert_eq!(crdt_call(OP_FREE, h2, 0, 0, 0, 0), OK);
+        assert_eq!(crdt_call(OP_FREE, h3, 0, 0, 0, 0), OK);
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn full_host_atomic_replay_and_bucket_slice_sync() {
+        let _serial = RUNTIME_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h_a = u32::try_from(crdt_call(OP_CREATE, 0, KIND_AWORSET, 0, 0, 0)).unwrap();
+        let h_b = u32::try_from(crdt_call(OP_CREATE, 0, KIND_AWORSET, 0, 0, 0)).unwrap();
+
+        let len = stage_bytes(b"hello");
+        assert_eq!(crdt_call(OP_AWORSET_INSERT, h_a, len, 0, 1, 0), OK);
+        let d1 = read_result();
+
+        // Bucket slice digest + delta_since_buckets syncs h_a -> h_b.
+        let b_idx = delta_crdt::bucket_of(1, 4);
+        let b_len = stage_bytes(&b_idx.to_le_bytes());
+        assert_eq!(b_len, 2);
+        assert_eq!(crdt_call(OP_DIGEST_BUCKETS, h_b, 4, 1, 0, 0), OK);
+        let empty_slice = read_result();
+
+        let mut slice_in = vec![4u8];
+        slice_in.extend_from_slice(&1u16.to_le_bytes());
+        slice_in.extend_from_slice(&b_idx.to_le_bytes());
+        slice_in.extend_from_slice(&empty_slice);
+        let slen = stage_bytes(&slice_in);
+        assert_eq!(crdt_call(OP_DELTA_SINCE_BUCKETS, h_a, slen, 4096, 0, 0), OK);
+        let sync_delta = read_result();
+        let dlen = stage_bytes(&sync_delta);
+        assert_eq!(crdt_call(OP_APPLY_DELTA, h_b, dlen, 0, 0, 0), OK);
+        assert_eq!(crdt_call(OP_LEN, h_b, 0, 0, 0, 0), 1);
+
+        // Atomic replay: record 1 valid, record 2 has valid header tag but corrupt body -> h_c stays empty!
+        let h_c = u32::try_from(crdt_call(OP_CREATE, 0, KIND_AWORSET, 0, 0, 0)).unwrap();
+        let (mut raw_log, h0) = DeltaLog::encode_header(WireTag::AwOrSet, 0, [0u8; 32]).unwrap();
+        let (s1, h1, f1) =
+            DeltaLog::encode_next_frame(WireTag::AwOrSet, 0, h0, &d1, &WASM_STORAGE_LIMITS)
+                .unwrap();
+        let corrupt = [
+            b'D',
+            b'C',
+            b'R',
+            b'D',
+            0x01,
+            WireTag::AwOrSet as u8,
+            0xFF,
+            0xFF,
+        ];
+        let (_s2, _h2, f2) =
+            DeltaLog::encode_next_frame(WireTag::AwOrSet, s1, h1, &corrupt, &WASM_STORAGE_LIMITS)
+                .unwrap();
+        raw_log.extend_from_slice(&f1);
+        raw_log.extend_from_slice(&f2);
+        let rlen = stage_bytes(&raw_log);
+        assert_eq!(
+            crdt_call(OP_DELTALOG_REPLAY, h_c, rlen, 0, 0, 0),
+            ERR_WIRE_DECODE
+        );
+        assert_eq!(crdt_call(OP_LEN, h_c, 0, 0, 0, 0), 0);
+
+        assert_eq!(crdt_call(OP_FREE, h_a, 0, 0, 0, 0), OK);
+        assert_eq!(crdt_call(OP_FREE, h_b, 0, 0, 0, 0), OK);
+        assert_eq!(crdt_call(OP_FREE, h_c, 0, 0, 0, 0), OK);
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn full_host_doc_stability_ignores_absent_junk_paths() {
+        let _serial = RUNTIME_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let h_doc = u32::try_from(crdt_call(OP_CREATE, 0, KIND_DOCMAP, 0, 0, 0)).unwrap();
+        let peers = [1u64, 2u64];
+        let mut peer_bytes = Vec::new();
+        for p in peers {
+            peer_bytes.extend_from_slice(&p.to_le_bytes());
+        }
+        let plen = stage_bytes(&peer_bytes);
+        assert_eq!(plen, 16);
+        let h_tr = u32::try_from(crdt_call(OP_DOC_STABILITY_CREATE, 0, 2, 0, 0, 0)).unwrap();
+
+        let mut junk = DocMap::new();
+        let _ = junk.text_insert(2, &["absent-junk"], 0, 'x').unwrap();
+        let junk_rep = junk.stability_report(2).encode_to_vec().unwrap();
+        let jlen = stage_bytes(&junk_rep);
+        assert_eq!(
+            crdt_call(OP_DOC_STABILITY_OBSERVE, h_tr, jlen, h_doc, 2, 0),
+            0
+        );
+
+        assert_eq!(crdt_call(OP_FREE, h_tr, 0, 0, 0, 0), OK);
+        assert_eq!(crdt_call(OP_FREE, h_doc, 0, 0, 0, 0), OK);
     }
 }

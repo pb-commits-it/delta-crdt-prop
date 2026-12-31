@@ -8,8 +8,12 @@ import {
   DeltaCrdtError,
   DeltaCrdtInstanceDeadError,
   DeltaCrdtRuntime,
+  MAX_DOC_PATH_BYTES,
+  MAX_DOC_SET_ELEM_BYTES,
+  MAX_DOC_VALUE_BYTES,
   MAX_INPUT_BYTES,
   WasmErrorCode,
+  WireTag,
 } from "../src/index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -21,12 +25,28 @@ const WASM_PATH =
     process.env["CARGO_TARGET_DIR"] || "target",
     "wasm32-unknown-unknown/wasm-release/delta_crdt_wasm.opt.wasm",
   );
+const WASM_FULL_PATH =
+  process.env["DELTA_CRDT_WASM_FULL_PATH"] ||
+  resolve(
+    __dirname,
+    "../../..",
+    process.env["CARGO_TARGET_DIR"] || "target",
+    "wasm32-unknown-unknown/wasm-release/delta_crdt_wasm_full.opt.wasm",
+  );
 
 /** Generous per-payload budget; the pre-fix module took 3.5 s to 348 s. */
 const BUDGET_MS = 5_000;
 
 async function loadRuntime(): Promise<DeltaCrdtRuntime> {
   return DeltaCrdtRuntime.instantiate(await readFile(WASM_PATH));
+}
+
+async function loadFullRuntime(): Promise<DeltaCrdtRuntime> {
+  return DeltaCrdtRuntime.instantiate(await readFile(WASM_FULL_PATH));
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("hex");
 }
 
 /** Minimal `DCRD` v1 wire builder (canonical LEB128). */
@@ -673,5 +693,328 @@ test("stability reports are bound to the authenticated sender", async () => {
   } finally {
     f.free();
     t.free();
+  }
+});
+
+test("native-vs-WASM same-dot adversarial collision parity across all 5 CRDTs", async () => {
+  const compactRt = await loadRuntime();
+  const fullRt = await loadFullRuntime();
+
+  // 1. AwOrSet: conflicting same-dot (1,1) for "alpha" vs "beta" -> pinned native merged hex
+  {
+    const a = compactRt.createAwOrSet();
+    const b = compactRt.createAwOrSet();
+    const ab = compactRt.createAwOrSet();
+    const ba = compactRt.createAwOrSet();
+    try {
+      const da = a.insert(1n, "alpha");
+      const db = b.insert(1n, "beta");
+      ab.applyDelta(da);
+      ab.applyDelta(db);
+      ba.applyDelta(db);
+      ba.applyDelta(da);
+      assert.deepEqual(ab.encode(), ba.encode());
+      assert.equal(toHex(ab.encode()), "444352440102010101010100");
+    } finally {
+      a.free();
+      b.free();
+      ab.free();
+      ba.free();
+    }
+  }
+
+  // 2. MvRegister: conflicting same-dot (1,1) for "alpha" vs "beta" -> max wins ("beta")
+  {
+    const a = compactRt.createMvRegister();
+    const b = compactRt.createMvRegister();
+    const ab = compactRt.createMvRegister();
+    const ba = compactRt.createMvRegister();
+    try {
+      const da = a.write(1n, "alpha");
+      const db = b.write(1n, "beta");
+      ab.applyDelta(da);
+      ab.applyDelta(db);
+      ba.applyDelta(db);
+      ba.applyDelta(da);
+      assert.deepEqual(ab.encode(), ba.encode());
+      assert.equal(toHex(ab.encode()), "44435244010301010101010101010462657461");
+    } finally {
+      a.free();
+      b.free();
+      ab.free();
+      ba.free();
+    }
+  }
+
+  // 3. LwwMap: conflicting same-dot (1,1) on key "k" ts=10 -> max wins ("beta")
+  {
+    const a = compactRt.createLwwMap();
+    const b = compactRt.createLwwMap();
+    const ab = compactRt.createLwwMap();
+    const ba = compactRt.createLwwMap();
+    try {
+      const da = a.put(1n, "k", "alpha", 10n);
+      const db = b.put(1n, "k", "beta", 10n);
+      ab.applyDelta(da);
+      ab.applyDelta(db);
+      ba.applyDelta(db);
+      ba.applyDelta(da);
+      assert.deepEqual(ab.encode(), ba.encode());
+      assert.equal(
+        toHex(ab.encode()),
+        "444352440104010101010101016b0101010a0462657461",
+      );
+    } finally {
+      a.free();
+      b.free();
+      ab.free();
+      ba.free();
+    }
+  }
+
+  // 4. FugueText: conflicting same-dot (1,1) 'A' vs 'B' -> max wins ('B')
+  {
+    const a = compactRt.createFugueText();
+    const b = compactRt.createFugueText();
+    const ab = compactRt.createFugueText();
+    const ba = compactRt.createFugueText();
+    try {
+      const da = a.insertChar(1n, 0, "A");
+      const db = b.insertChar(1n, 0, "B");
+      ab.applyDelta(da);
+      ab.applyDelta(db);
+      ba.applyDelta(db);
+      ba.applyDelta(da);
+      assert.deepEqual(ab.encode(), ba.encode());
+      assert.equal(
+        toHex(ab.encode()),
+        "44435244010501010101010000000101010001000142",
+      );
+    } finally {
+      a.free();
+      b.free();
+      ab.free();
+      ba.free();
+    }
+  }
+
+  // 5. DocMap: conflicting same-dot (1,1) LWW + FugueText -> pinned native merged hex
+  {
+    const a = fullRt.createDocMap();
+    const b = fullRt.createDocMap();
+    const ab = fullRt.createDocMap();
+    const ba = fullRt.createDocMap();
+    try {
+      a.putLww(1n, ["k"], "alpha", 10n);
+      a.textInsert(1n, ["t"], 0, "A");
+      b.putLww(1n, ["k"], "beta", 10n);
+      b.textInsert(1n, ["t"], 0, "B");
+      const encA = a.encode();
+      const encB = b.encode();
+      ab.applyDelta(encA);
+      ab.applyDelta(encB);
+      ba.applyDelta(encB);
+      ba.applyDelta(encA);
+      assert.deepEqual(ab.encode(), ba.encode());
+      assert.equal(
+        toHex(ab.encode()),
+        "44435244010a010101010101046b0000010101010a04626574610101017401010101010000000101010001000142",
+      );
+    } finally {
+      a.free();
+      b.free();
+      ab.free();
+      ba.free();
+    }
+  }
+});
+
+test("DocMap rejects lone surrogates, invalid depth, and key/value caps without poisoning runtime", async () => {
+  const rt = await loadFullRuntime();
+  const doc = rt.createDocMap();
+  try {
+    // Lone surrogates rejected across paths, LWW string values, set elements, and text
+    assert.throws(() => doc.putLww(1n, ["a\uD800"], "v", 1n), RangeError);
+    assert.throws(() => doc.putLww(1n, ["a"], "bad\uDC00", 1n), RangeError);
+    assert.throws(() => doc.setInsert(1n, ["s"], "\uDBFF"), RangeError);
+    assert.throws(() => doc.textInsert(1n, ["t"], 0, "x\uD800y"), RangeError);
+
+    // Empty path and depth > 16 rejected cleanly with InvalidInput
+    assert.throws(
+      () => doc.putLww(1n, [], "v", 1n),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.InvalidInput,
+    );
+    const tooDeep = Array.from({ length: 17 }, (_, i) => `p${i}`);
+    assert.throws(
+      () => doc.putLww(1n, tooDeep, "v", 1n),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.InvalidInput,
+    );
+
+    // Oversized escaped path, set element, and LWW value refused with ResourceLimit
+    assert.throws(
+      () => doc.putLww(1n, ["x".repeat(MAX_DOC_PATH_BYTES + 1)], "v", 1n),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+    );
+    assert.throws(
+      () => doc.setInsert(1n, ["tags"], "e".repeat(MAX_DOC_SET_ELEM_BYTES + 1)),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+    );
+    assert.throws(
+      () =>
+        doc.putLww(
+          1n,
+          ["blob"],
+          new Uint8Array(MAX_DOC_VALUE_BYTES + 1),
+          1n,
+        ),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.ResourceLimit,
+    );
+
+    assert.equal(rt.isDead, false);
+    assert.equal(doc.len(), 0);
+  } finally {
+    doc.free();
+  }
+});
+
+test("in-place snapshot encode near the local heap limit never traps", async () => {
+  const rt = await loadFullRuntime();
+  const f = rt.createFugueText();
+  try {
+    let lastValidSnap: Uint8Array | null = null;
+    for (let i = 0; i < 40; i++) {
+      try {
+        f.insertText(1n, f.len(), "s".repeat(15_000));
+      } catch (err) {
+        assert.ok(
+          err instanceof DeltaCrdtError &&
+            err.code === WasmErrorCode.ResourceLimit,
+        );
+        break;
+      }
+      if (i % 4 === 0) {
+        try {
+          lastValidSnap = f.snapshot(BigInt(i + 1));
+        } catch (err) {
+          assert.ok(
+            err instanceof DeltaCrdtError &&
+              err.code === WasmErrorCode.ResourceLimit,
+          );
+        }
+      }
+    }
+    // Exercise snapshot right at the saturated heap limit — must succeed or return ResourceLimit, never trap!
+    try {
+      const snap = f.snapshot(99n);
+      assert.ok(snap.byteLength > 51);
+      lastValidSnap = snap;
+    } catch (err) {
+      assert.ok(
+        err instanceof DeltaCrdtError &&
+          err.code === WasmErrorCode.ResourceLimit,
+      );
+    }
+    assert.equal(rt.isDead, false);
+    assert.ok(lastValidSnap !== null && lastValidSnap.byteLength > 51);
+
+    // Verify the captured snapshot restores cleanly when <= 1 MiB.
+    if (lastValidSnap.byteLength <= MAX_INPUT_BYTES) {
+      const peerRt = await loadFullRuntime();
+      const restored = peerRt.createFugueText();
+      try {
+        restored.restoreSnapshot(lastValidSnap);
+        assert.ok(restored.len() > 0);
+      } finally {
+        restored.free();
+      }
+    }
+  } finally {
+    f.free();
+  }
+});
+
+test("deltaSinceBuckets heap-budget parity, wrong-tag append rejection, and atomic DeltaLog replay", async () => {
+  const rt = await loadFullRuntime();
+  const storageRt = await loadFullRuntime();
+  const f = rt.createFugueText();
+  const s = storageRt.createAwOrSet();
+  const atomicDst = storageRt.createAwOrSet();
+  try {
+    // Fill heap near limit, verify deltaSinceBuckets stays bounded and never traps.
+    for (let i = 0; i < 40; i++) {
+      try {
+        f.insertText(1n, f.len(), "z".repeat(20_000));
+      } catch {
+        break;
+      }
+    }
+    const emptyPeer = storageRt.createFugueText();
+    const emptySlice = emptyPeer.digestBuckets(4, [0, 1, 2, 3]);
+    emptyPeer.free();
+    try {
+      const { delta } = f.deltaSinceBuckets(4, [0, 1, 2, 3], emptySlice, 0xffff_ffff);
+      assert.ok(delta.byteLength <= MAX_INPUT_BYTES);
+    } catch (err) {
+      assert.ok(
+        err instanceof DeltaCrdtError &&
+          err.code === WasmErrorCode.ResourceLimit,
+      );
+    }
+    assert.equal(rt.isDead, false);
+
+    // DeltaLogAppender rejects a delta whose wire tag disagrees with payloadTag.
+    const appender = storageRt.createDeltaLogAppender(WireTag.AwOrSet, 0n);
+    const badTagDelta = new Uint8Array([
+      0x44, 0x43, 0x52, 0x44, 0x01, WireTag.DocMap, 0x00,
+    ]);
+    assert.throws(
+      () => appender.append(badTagDelta),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.WireDecode,
+    );
+
+    // Atomic replay: record 1 valid, record 2 has valid header tag + valid chain hash
+    // but malformed inner body -> replay fails closed without applying record 1!
+    const goodDelta = s.insert(1n, "must-not-leak");
+    appender.append(goodDelta);
+    const corruptBody = new Uint8Array([
+      0x44, 0x43, 0x52, 0x44, 0x01, WireTag.AwOrSet, 0xff, 0xff,
+    ]);
+    appender.append(corruptBody);
+    assert.throws(
+      () => atomicDst.replayDeltaLog(appender.toBytes()),
+      (err: unknown) =>
+        err instanceof DeltaCrdtError && err.code === WasmErrorCode.WireDecode,
+    );
+    assert.equal(atomicDst.len(), 0);
+  } finally {
+    f.free();
+    s.free();
+    atomicDst.free();
+  }
+});
+
+test("capabilities query stays exempt from heap-budget limits on a saturated runtime", async () => {
+  const rt = await loadFullRuntime();
+  const f = rt.createFugueText();
+  try {
+    for (let i = 0; i < 40; i++) {
+      try {
+        f.insertText(1n, f.len(), "c".repeat(20_000));
+      } catch {
+        break;
+      }
+    }
+    assert.equal(rt.isDead, false);
+    assert.equal(rt.capabilities.merkle, true);
+    assert.equal(rt.capabilities.doc, true);
+    assert.equal(rt.capabilities.storage, true);
+  } finally {
+    f.free();
   }
 });

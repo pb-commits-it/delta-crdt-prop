@@ -1,6 +1,6 @@
 {
   "name": "delta-crdt-prop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-runtime-dependency TypeScript SDK for delta-crdt WebAssembly causal CRDTs",
   "license": "MIT",
   "type": "module",

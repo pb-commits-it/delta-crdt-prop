@@ -32,11 +32,17 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::JoinSemilattice;
-use crate::hash::Sha256;
+use crate::hash::sha256_parts;
 use crate::wire::{
     MAX_WIRE_BYTES, WIRE_MAGIC, WIRE_VERSION, WireDecode, WireEncode, WireError, WireReader,
     WireTag, WireWriter,
 };
+
+/// Borrowed parts returned by [`Snapshot::verify_slice`].
+pub type VerifiedSnapshotSlice<'a> = (WireTag, u64, [u8; 32], &'a [u8]);
+/// Summary `(record_count, discarded_tail_bytes)` returned by [`DeltaLog::visit_segment`].
+pub type SegmentVisitSummary = (usize, usize);
+type FrameVisitor<'a> = &'a mut dyn FnMut(u64, &[u8; 32], &[u8]) -> Result<(), StorageError>;
 
 const SNAP_DOMAIN: &[u8; 12] = b"DCRD-SNAP-V1";
 const LOG_GEN_DOMAIN: &[u8; 15] = b"DCRD-LOG-V1-GEN";
@@ -177,6 +183,23 @@ impl fmt::Display for StorageError {
 
 impl core::error::Error for StorageError {}
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn read_frame_header(r: &mut WireReader<'_>) -> Result<(u64, u32, [u8; 8]), WireError> {
+    let seq = r.read_u64_le()?;
+    let delta_len = r.read_u32_le()?;
+    let hdr_check = r.read_fixed_8()?;
+    Ok((seq, delta_len, hdr_check))
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn read_storage_meta(r: &mut WireReader<'_>) -> Result<(WireTag, u64, [u8; 32]), StorageError> {
+    let payload_tag = parse_state_tag(r.read_u8()?)?;
+    let epoch = r.read_u64_le()?;
+    let digest = r.read_fixed_32()?;
+    Ok((payload_tag, epoch, digest))
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn parse_state_tag(raw: u8) -> Result<WireTag, StorageError> {
     let tag = WireTag::from_u8(raw).map_err(|_| StorageError::UnsupportedPayloadTag(raw))?;
     if !tag.is_crdt_state() {
@@ -185,6 +208,7 @@ fn parse_state_tag(raw: u8) -> Result<WireTag, StorageError> {
     Ok(tag)
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn validate_payload_wire_header(payload: &[u8], expected: WireTag) -> Result<(), StorageError> {
     if payload.len() < 6 {
         return Err(StorageError::Wire(WireError::UnexpectedEof));
@@ -208,12 +232,12 @@ fn validate_payload_wire_header(payload: &[u8], expected: WireTag) -> Result<(),
 /// `SHA256(b"DCRD-SNAP-V1" || [payload_tag] || epoch.to_le_bytes() || payload)`.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn snapshot_digest(payload_tag: WireTag, epoch: u64, payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(SNAP_DOMAIN);
-    h.update(&[payload_tag as u8]);
-    h.update(&epoch.to_le_bytes());
-    h.update(payload);
-    h.finalize()
+    sha256_parts(&[
+        SNAP_DOMAIN,
+        &[payload_tag as u8],
+        &epoch.to_le_bytes(),
+        payload,
+    ])
 }
 
 /// Deterministic header-bound SHA-256 integrity-checked CRDT checkpoint
@@ -242,25 +266,21 @@ impl Snapshot {
         })
     }
 
-    /// Encodes a [`Snapshot`] directly into a single buffer without copying the
-    /// CRDT payload twice, using `write_body` to serialize the payload body.
+    /// Patches a pre-reserved 51-byte [`Snapshot`] header at the front of `out`
+    /// (where `out[51..]` already holds the full `DCRD` CRDT payload) in place
+    /// with zero payload copy.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn encode_in_place_with<F>(
+    pub fn finalize_in_place(
         payload_tag: WireTag,
         epoch: u64,
-        write_body: F,
-    ) -> Result<Vec<u8>, StorageError>
-    where
-        F: FnOnce(&mut WireWriter) -> Result<(), WireError>,
-    {
+        mut out: Vec<u8>,
+    ) -> Result<Vec<u8>, StorageError> {
         if !payload_tag.is_crdt_state() {
             return Err(StorageError::UnsupportedPayloadTag(payload_tag as u8));
         }
-        let mut w = WireWriter::new();
-        w.write_raw_bytes(&[0u8; SNAPSHOT_HEADER_LEN])?;
-        w.write_header(payload_tag)?;
-        write_body(&mut w)?;
-        let mut out = w.into_bytes();
+        if out.len() < SNAPSHOT_HEADER_LEN {
+            return Err(StorageError::Wire(WireError::UnexpectedEof));
+        }
         let payload_len = out.len() - SNAPSHOT_HEADER_LEN;
         let payload_len_u32 =
             u32::try_from(payload_len).map_err(|_| StorageError::SizeLimitExceeded {
@@ -278,22 +298,42 @@ impl Snapshot {
         Ok(out)
     }
 
+    /// Encodes a [`Snapshot`] directly into a single buffer without copying the
+    /// CRDT payload twice, using `write_body` to serialize the payload body.
+    pub fn encode_in_place_with<F>(
+        payload_tag: WireTag,
+        epoch: u64,
+        write_body: F,
+    ) -> Result<Vec<u8>, StorageError>
+    where
+        F: FnOnce(&mut WireWriter) -> Result<(), WireError>,
+    {
+        if !payload_tag.is_crdt_state() {
+            return Err(StorageError::UnsupportedPayloadTag(payload_tag as u8));
+        }
+        let mut w = WireWriter::new();
+        w.write_raw_bytes(&[0u8; SNAPSHOT_HEADER_LEN])?;
+        w.write_header(payload_tag)?;
+        write_body(&mut w)?;
+        Self::finalize_in_place(payload_tag, epoch, w.into_bytes())
+    }
+
     /// Encodes `value` directly as a [`Snapshot`] in a single buffer without a
     /// duplicate payload copy.
     pub fn encode_in_place<T: WireEncode>(epoch: u64, value: &T) -> Result<Vec<u8>, StorageError> {
         Self::encode_in_place_with(T::WIRE_TAG, epoch, |w| value.encode_body(w))
     }
 
-    /// Decodes and verifies a [`Snapshot`] fail-closed under `limits`.
+    /// Verifies a [`Snapshot`] slice fail-closed under `limits` without copying
+    /// the inner CRDT payload, returning `(payload_tag, epoch, digest, payload)`.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn decode_with_limits(bytes: &[u8], limits: &StorageLimits) -> Result<Self, StorageError> {
+    pub fn verify_slice<'a>(
+        bytes: &'a [u8],
+        limits: &StorageLimits,
+    ) -> Result<VerifiedSnapshotSlice<'a>, StorageError> {
         let mut r = WireReader::begin(bytes, WireTag::Snapshot)?;
-        let raw_tag = r.read_u8()?;
-        let payload_tag = parse_state_tag(raw_tag)?;
-        let epoch = r.read_u64_le()?;
-        let digest = r.read_fixed_32()?;
-        let raw_len = r.read_u32_le()?;
-        let payload_len = raw_len as usize;
+        let (payload_tag, epoch, digest) = read_storage_meta(&mut r)?;
+        let payload_len = r.read_u32_le()? as usize;
         let max_snap = limits.max_snapshot_bytes.min(MAX_WIRE_BYTES);
         if payload_len > max_snap {
             return Err(StorageError::SizeLimitExceeded {
@@ -308,6 +348,13 @@ impl Snapshot {
             return Err(StorageError::ChecksumMismatch);
         }
         validate_payload_wire_header(payload, payload_tag)?;
+        Ok((payload_tag, epoch, digest, payload))
+    }
+
+    /// Decodes and verifies a [`Snapshot`] fail-closed under `limits`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn decode_with_limits(bytes: &[u8], limits: &StorageLimits) -> Result<Self, StorageError> {
+        let (payload_tag, epoch, digest, payload) = Self::verify_slice(bytes, limits)?;
         Ok(Self {
             payload_tag,
             epoch,
@@ -494,12 +541,12 @@ pub fn delta_log_genesis_hash(
     base_epoch: u64,
     base_digest: [u8; 32],
 ) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(LOG_GEN_DOMAIN);
-    h.update(&[payload_tag as u8]);
-    h.update(&base_epoch.to_le_bytes());
-    h.update(&base_digest);
-    h.finalize()
+    sha256_parts(&[
+        LOG_GEN_DOMAIN,
+        &[payload_tag as u8],
+        &base_epoch.to_le_bytes(),
+        &base_digest,
+    ])
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -509,13 +556,13 @@ fn compute_frame_header_check(
     seq: u64,
     delta_len: u32,
 ) -> [u8; 8] {
-    let mut h = Sha256::new();
-    h.update(LOG_HDR_DOMAIN);
-    h.update(&[DELTA_LOG_FRAME_MAGIC, payload_tag as u8]);
-    h.update(prev_hash);
-    h.update(&seq.to_le_bytes());
-    h.update(&delta_len.to_le_bytes());
-    let full = h.finalize();
+    let full = sha256_parts(&[
+        LOG_HDR_DOMAIN,
+        &[DELTA_LOG_FRAME_MAGIC, payload_tag as u8],
+        prev_hash,
+        &seq.to_le_bytes(),
+        &delta_len.to_le_bytes(),
+    ]);
     let mut out = [0u8; 8];
     out.copy_from_slice(&full[..8]);
     out
@@ -529,14 +576,14 @@ fn compute_frame_chain_hash(
     delta_len: u32,
     delta_bytes: &[u8],
 ) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(LOG_REC_DOMAIN);
-    h.update(prev_hash);
-    h.update(&seq.to_le_bytes());
-    h.update(&[payload_tag as u8]);
-    h.update(&delta_len.to_le_bytes());
-    h.update(delta_bytes);
-    h.finalize()
+    sha256_parts(&[
+        LOG_REC_DOMAIN,
+        prev_hash,
+        &seq.to_le_bytes(),
+        &[payload_tag as u8],
+        &delta_len.to_le_bytes(),
+        delta_bytes,
+    ])
 }
 
 /// Append-only header- and frame-header-verified SHA-256 hash-chained CRDT
@@ -594,27 +641,23 @@ impl DeltaLog {
             return Err(StorageError::UnsupportedPayloadTag(payload_tag as u8));
         }
         let h0 = delta_log_genesis_hash(payload_tag, base_epoch, base_digest);
-        let mut w = WireWriter::begin(WireTag::DeltaLog)?;
-        w.write_u8(payload_tag as u8)?;
-        w.write_u64_le(base_epoch)?;
-        w.write_raw_bytes(&base_digest)?;
-        w.write_raw_bytes(&h0[..8])?;
-        Ok((w.into_bytes(), h0))
+        let mut hdr = Vec::with_capacity(DELTA_LOG_HEADER_LEN);
+        hdr.extend_from_slice(&WIRE_MAGIC);
+        hdr.push(WIRE_VERSION);
+        hdr.push(WireTag::DeltaLog as u8);
+        hdr.push(payload_tag as u8);
+        hdr.extend_from_slice(&base_epoch.to_le_bytes());
+        hdr.extend_from_slice(&base_digest);
+        hdr.extend_from_slice(&h0[..8]);
+        Ok((hdr, h0))
     }
 
     /// Decodes and verifies the leading 55-byte log header fail-closed.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn decode_header(bytes: &[u8]) -> Result<DeltaLogHeader, StorageError> {
-        if bytes.len() < DELTA_LOG_HEADER_LEN {
-            return Err(StorageError::Wire(WireError::UnexpectedEof));
-        }
-        let mut r = WireReader::begin(&bytes[..DELTA_LOG_HEADER_LEN], WireTag::DeltaLog)?;
-        let raw_tag = r.read_u8()?;
-        let payload_tag = parse_state_tag(raw_tag)?;
-        let base_epoch = r.read_u64_le()?;
-        let base_digest = r.read_fixed_32()?;
+        let mut r = WireReader::begin(bytes, WireTag::DeltaLog)?;
+        let (payload_tag, base_epoch, base_digest) = read_storage_meta(&mut r)?;
         let header_check = r.read_fixed_8()?;
-        r.finish()?;
         let genesis_hash = delta_log_genesis_hash(payload_tag, base_epoch, base_digest);
         if header_check != genesis_hash[..8] {
             return Err(StorageError::ChecksumMismatch);
@@ -785,24 +828,22 @@ impl DeltaLog {
         total
     }
 
-    /// Verifies and decodes a contiguous segment of raw `DeltaLog` frames
-    /// starting from an already-verified head `(prev_seq, prev_hash)`.
+    /// Zero-copy streaming verifier for a contiguous segment of raw `DeltaLog`
+    /// frames starting from `*head = (prev_seq, prev_hash)`, updating `*head` in
+    /// place and invoking `on_frame` for each verified frame without allocating
+    /// `Vec<DeltaLogRecord>`.
     ///
-    /// When `tolerant == false`, any truncation or corruption fails closed.
-    /// When `tolerant == true`, only (i) an incomplete `< 21 B` header starting
-    /// with `0xD1` or (ii) a frame whose 21-byte header AND `frame_hdr_check`
-    /// verified cleanly but whose body/chain hash runs past EOF is classified
-    /// as a torn tail.
+    /// Returns `(record_count, discarded_tail_bytes)`.
     #[allow(clippy::too_many_lines)]
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn decode_segment(
+    pub fn visit_segment(
         payload_tag: WireTag,
-        prev_seq: u64,
-        prev_hash: [u8; 32],
+        head: &mut (u64, [u8; 32]),
         segment_bytes: &[u8],
         limits: &StorageLimits,
         tolerant: bool,
-    ) -> Result<DeltaLogSegment, StorageError> {
+        on_frame: FrameVisitor<'_>,
+    ) -> Result<SegmentVisitSummary, StorageError> {
         if !payload_tag.is_crdt_state() {
             return Err(StorageError::UnsupportedPayloadTag(payload_tag as u8));
         }
@@ -812,20 +853,20 @@ impl DeltaLog {
                 max: limits.max_log_bytes,
             });
         }
-        let mut records = Vec::new();
-        let mut pos = 0usize;
-        let mut cur_seq = prev_seq;
-        let mut cur_hash = prev_hash;
+        let mut r = WireReader::new(segment_bytes)?;
+        let (mut cur_seq, mut cur_hash) = *head;
+        let mut count = 0usize;
         let mut discarded_tail_bytes = 0usize;
 
-        while pos < segment_bytes.len() {
-            let rem = segment_bytes.len() - pos;
-            if records.len() >= limits.max_log_records {
+        while r.remaining() > 0 {
+            let frame_start = r.position();
+            let rem = r.remaining();
+            if count >= limits.max_log_records {
                 return Err(StorageError::RecordLimitExceeded {
                     max: limits.max_log_records,
                 });
             }
-            let magic = segment_bytes[pos];
+            let magic = r.read_u8()?;
             if magic != DELTA_LOG_FRAME_MAGIC {
                 return Err(StorageError::InvalidFrameMagic(magic));
             }
@@ -837,32 +878,13 @@ impl DeltaLog {
                 return Err(StorageError::Wire(WireError::UnexpectedEof));
             }
             let expected_seq = cur_seq.checked_add(1).ok_or(StorageError::EpochOverflow)?;
-            let seq = u64::from_le_bytes([
-                segment_bytes[pos + 1],
-                segment_bytes[pos + 2],
-                segment_bytes[pos + 3],
-                segment_bytes[pos + 4],
-                segment_bytes[pos + 5],
-                segment_bytes[pos + 6],
-                segment_bytes[pos + 7],
-                segment_bytes[pos + 8],
-            ]);
+            let (seq, delta_len_u32, hdr_check) = read_frame_header(&mut r)?;
             if seq != expected_seq {
                 return Err(StorageError::SequenceMismatch {
                     expected: expected_seq,
                     found: seq,
                 });
             }
-            let delta_len_u32 = u32::from_le_bytes([
-                segment_bytes[pos + 9],
-                segment_bytes[pos + 10],
-                segment_bytes[pos + 11],
-                segment_bytes[pos + 12],
-            ]);
-            let mut hdr_check = [0u8; 8];
-            hdr_check.copy_from_slice(&segment_bytes[pos + 13..pos + 21]);
-            // Verify frame_hdr_check BEFORE checking remaining length so a
-            // corrupted delta_len NEVER masquerades as a torn tail!
             let expected_hdr_check =
                 compute_frame_header_check(payload_tag, &cur_hash, seq, delta_len_u32);
             if hdr_check != expected_hdr_check {
@@ -875,82 +897,82 @@ impl DeltaLog {
                     max: limits.max_record_bytes,
                 });
             }
-            let frame_total = DELTA_LOG_FRAME_HEADER_LEN
-                .checked_add(delta_len)
-                .and_then(|n| n.checked_add(DELTA_LOG_FRAME_TRAILER_LEN))
+            let need_rest = delta_len
+                .checked_add(DELTA_LOG_FRAME_TRAILER_LEN)
                 .ok_or(StorageError::Wire(WireError::UnexpectedEof))?;
-            if rem < frame_total {
+            if r.remaining() < need_rest {
                 if tolerant {
-                    discarded_tail_bytes = rem;
+                    discarded_tail_bytes = segment_bytes.len() - frame_start;
                     break;
                 }
                 return Err(StorageError::Wire(WireError::UnexpectedEof));
             }
-            let body_start = pos + DELTA_LOG_FRAME_HEADER_LEN;
-            let body_end = body_start + delta_len;
-            let delta_bytes = &segment_bytes[body_start..body_end];
-            let mut chain_hash = [0u8; 32];
-            chain_hash.copy_from_slice(&segment_bytes[body_end..body_end + 32]);
+            let delta_bytes = r.read_raw_bytes(delta_len)?;
+            let chain_hash = r.read_fixed_32()?;
             let expected_chain =
                 compute_frame_chain_hash(payload_tag, &cur_hash, seq, delta_len_u32, delta_bytes);
             if chain_hash != expected_chain {
                 return Err(StorageError::ChecksumMismatch);
             }
             validate_payload_wire_header(delta_bytes, payload_tag)?;
-
-            records.push(DeltaLogRecord {
-                seq,
-                delta_bytes: delta_bytes.to_vec(),
-                chain_hash,
-            });
+            on_frame(seq, &chain_hash, delta_bytes)?;
+            count += 1;
             cur_seq = seq;
             cur_hash = chain_hash;
-            pos += frame_total;
         }
+        *head = (cur_seq, cur_hash);
+        Ok((count, discarded_tail_bytes))
+    }
 
+    /// Verifies and decodes a contiguous segment of raw `DeltaLog` frames
+    /// starting from an already-verified head `(prev_seq, prev_hash)`.
+    ///
+    /// When `tolerant == false`, any truncation or corruption fails closed.
+    /// When `tolerant == true`, only (i) an incomplete `< 21 B` header starting
+    /// with `0xD1` or (ii) a frame whose 21-byte header AND `frame_hdr_check`
+    /// verified cleanly but whose body/chain hash runs past EOF is classified
+    /// as a torn tail.
+    pub fn decode_segment(
+        payload_tag: WireTag,
+        prev_seq: u64,
+        prev_hash: [u8; 32],
+        segment_bytes: &[u8],
+        limits: &StorageLimits,
+        tolerant: bool,
+    ) -> Result<DeltaLogSegment, StorageError> {
+        let mut records = Vec::new();
+        let mut head = (prev_seq, prev_hash);
+        let (_, discarded_tail_bytes) = Self::visit_segment(
+            payload_tag,
+            &mut head,
+            segment_bytes,
+            limits,
+            tolerant,
+            &mut |seq, chain_hash, delta_bytes| {
+                records.push(DeltaLogRecord {
+                    seq,
+                    delta_bytes: delta_bytes.to_vec(),
+                    chain_hash: *chain_hash,
+                });
+                Ok(())
+            },
+        )?;
         Ok(DeltaLogSegment {
             payload_tag,
             records,
-            head: (cur_seq, cur_hash),
+            head,
             discarded_tail_bytes,
         })
     }
 
-    /// Strict fail-closed decode under `limits`.
+    /// Verifies and decodes a full [`DeltaLog`] (header + frames) in either
+    /// strict (`tolerant == false`) or prefix-tolerant (`tolerant == true`) mode.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn decode_with_limits(bytes: &[u8], limits: &StorageLimits) -> Result<Self, StorageError> {
-        if bytes.len() > limits.max_log_bytes {
-            return Err(StorageError::SizeLimitExceeded {
-                len: bytes.len(),
-                max: limits.max_log_bytes,
-            });
-        }
-        let hdr = Self::decode_header(bytes)?;
-        let seg = Self::decode_segment(
-            hdr.payload_tag,
-            0,
-            hdr.genesis_hash,
-            &bytes[DELTA_LOG_HEADER_LEN..],
-            limits,
-            false,
-        )?;
-        Ok(Self {
-            payload_tag: hdr.payload_tag,
-            base_epoch: hdr.base_epoch,
-            base_digest: hdr.base_digest,
-            genesis_hash: hdr.genesis_hash,
-            records: seg.records,
-        })
-    }
-
-    /// Crash-safe prefix-tolerant decode: recovers valid committed records prior
-    /// to an incomplete torn final frame, while failing closed on any header or
-    /// frame-header checksum failure or complete-frame tampering.
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn decode_prefix_tolerant(
+    fn decode_internal(
         bytes: &[u8],
         limits: &StorageLimits,
-    ) -> Result<DeltaLogRecovery, StorageError> {
+        tolerant: bool,
+    ) -> Result<(Self, usize), StorageError> {
         if bytes.len() > limits.max_log_bytes {
             return Err(StorageError::SizeLimitExceeded {
                 len: bytes.len(),
@@ -964,17 +986,36 @@ impl DeltaLog {
             hdr.genesis_hash,
             &bytes[DELTA_LOG_HEADER_LEN..],
             limits,
-            true,
+            tolerant,
         )?;
-        Ok(DeltaLogRecovery {
-            log: Self {
+        Ok((
+            Self {
                 payload_tag: hdr.payload_tag,
                 base_epoch: hdr.base_epoch,
                 base_digest: hdr.base_digest,
                 genesis_hash: hdr.genesis_hash,
                 records: seg.records,
             },
-            discarded_tail_bytes: seg.discarded_tail_bytes,
+            seg.discarded_tail_bytes,
+        ))
+    }
+
+    /// Strict fail-closed decode under `limits`.
+    pub fn decode_with_limits(bytes: &[u8], limits: &StorageLimits) -> Result<Self, StorageError> {
+        Self::decode_internal(bytes, limits, false).map(|(log, _)| log)
+    }
+
+    /// Crash-safe prefix-tolerant decode: recovers valid committed records prior
+    /// to an incomplete torn final frame, while failing closed on any header or
+    /// frame-header checksum failure or complete-frame tampering.
+    pub fn decode_prefix_tolerant(
+        bytes: &[u8],
+        limits: &StorageLimits,
+    ) -> Result<DeltaLogRecovery, StorageError> {
+        let (log, discarded_tail_bytes) = Self::decode_internal(bytes, limits, true)?;
+        Ok(DeltaLogRecovery {
+            log,
+            discarded_tail_bytes,
         })
     }
 

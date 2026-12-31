@@ -491,21 +491,15 @@ impl CausalContext {
         Ok((first, second))
     }
 
-    /// Returns a new context containing only intervals whose replica routes into
-    /// `buckets` at Merkle `depth` (`1..=8`).
-    ///
-    /// Runs in a single `O(intervals)` pass. Returns an empty context if `depth`
-    /// is out of range or `buckets` is not strictly ascending and `< 2^depth`.
-    #[must_use]
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn filter_buckets(&self, depth: u8, buckets: &[u16]) -> Self {
+    pub(crate) fn select_buckets(&self, depth: u8, buckets: &[u16], exclude: bool) -> Self {
         let Some(mask) = bucket_bitset(depth, buckets) else {
-            return Self::new();
+            return if exclude { self.clone() } else { Self::new() };
         };
         let mut out = Vec::new();
         let mut last: Option<(ReplicaId, bool)> = None;
         for &(r, lo, hi) in &self.ranges {
-            let keep = match last {
+            let in_set = match last {
                 Some((lr, lk)) if lr == r => lk,
                 _ => {
                     let b = crate::sync::bucket_of(r, depth);
@@ -514,11 +508,21 @@ impl CausalContext {
                     k
                 }
             };
-            if keep {
+            if in_set != exclude {
                 out.push((r, lo, hi));
             }
         }
         Self { ranges: out }
+    }
+
+    /// Returns a new context containing only intervals whose replica routes into
+    /// `buckets` at Merkle `depth` (`1..=8`).
+    ///
+    /// Runs in a single `O(intervals)` pass. Returns an empty context if `depth`
+    /// is out of range or `buckets` is not strictly ascending and `< 2^depth`.
+    #[must_use]
+    pub fn filter_buckets(&self, depth: u8, buckets: &[u16]) -> Self {
+        self.select_buckets(depth, buckets, false)
     }
 
     /// Returns a new context containing only intervals whose replica does NOT
@@ -527,28 +531,8 @@ impl CausalContext {
     /// Runs in a single `O(intervals)` pass. Returns a clone of `self` if `depth`
     /// is out of range or `buckets` is not strictly ascending and `< 2^depth`.
     #[must_use]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn exclude_buckets(&self, depth: u8, buckets: &[u16]) -> Self {
-        let Some(mask) = bucket_bitset(depth, buckets) else {
-            return self.clone();
-        };
-        let mut out = Vec::new();
-        let mut last: Option<(ReplicaId, bool)> = None;
-        for &(r, lo, hi) in &self.ranges {
-            let exclude = match last {
-                Some((lr, le)) if lr == r => le,
-                _ => {
-                    let b = crate::sync::bucket_of(r, depth);
-                    let e = bucket_in_bitset(&mask, b);
-                    last = Some((r, e));
-                    e
-                }
-            };
-            if !exclude {
-                out.push((r, lo, hi));
-            }
-        }
-        Self { ranges: out }
+        self.select_buckets(depth, buckets, true)
     }
 
     /// Returns `true` iff `depth` and `buckets` are valid (strictly ascending

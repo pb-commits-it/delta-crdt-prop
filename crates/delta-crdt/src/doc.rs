@@ -43,15 +43,17 @@ use core::fmt;
 
 use crate::context::{CausalContext, ContextError};
 use crate::dot::ReplicaId;
-use crate::fugue::{Fugue, FugueDigest, FugueError};
+use crate::fugue::{Fugue, FugueDigest, FugueError, FugueNode};
 use crate::hash::Sha256;
-use crate::lwwmap::LwwMap;
+use crate::lwwmap::{LwwMap, LwwValue};
 use crate::stability::StabilityTracker;
 use crate::sync::{
     ContextMerkle, MAX_MERKLE_DEPTH, SYNC_DOT_ITEM_OVERHEAD, SYNC_FUGUE_NODE_WEIGHT, SyncError,
     SyncableCrdt, bucket_of,
 };
-use crate::wire::{WireDecode, WireEncode, WireError, WireReader, WireTag, WireWriter};
+use crate::wire::{
+    WireDecode, WireEncode, WireError, WireReader, WireTag, WireWriter, is_valid_utf8,
+};
 use crate::{CausalDigest, DeltaCrdt, JoinSemilattice};
 
 /// Maximum permitted path depth (number of segments).
@@ -68,7 +70,23 @@ pub const MAX_DOC_KEY_BYTES: usize = MAX_DOC_PATH_BYTES + 1 + MAX_DOC_SET_ELEM_B
 pub const MAX_DOC_VALUE_BYTES: usize = 768 * 1024;
 
 type TextEntries = Vec<(Vec<u8>, Fugue<char>)>;
+#[cfg(not(target_arch = "wasm32"))]
 type TextBucketRanges = (usize, [Vec<(ReplicaId, u64, u64)>; 5]);
+
+/// Shared worst-case wire weight function for byte-keyed `LwwMap` bounded sync.
+#[allow(clippy::ptr_arg)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn byte_map_wire_weight(k: &Vec<u8>, lv: &LwwValue<Vec<u8>>) -> usize {
+    k.len()
+        .saturating_add(lv.value.len())
+        .saturating_add(SYNC_DOT_ITEM_OVERHEAD)
+}
+
+/// Shared worst-case wire weight function for `Fugue<char>` bounded sync.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn fugue_char_wire_weight(_node: &FugueNode<char>) -> usize {
+    SYNC_FUGUE_NODE_WEIGHT
+}
 
 const FIELD_KIND_LWW: u8 = 0x01;
 const FIELD_KIND_SET: u8 = 0x02;
@@ -132,8 +150,29 @@ impl fmt::Display for DocError {
 
 impl core::error::Error for DocError {}
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn append_escaped_seg(out: &mut Vec<u8>, seg: &[u8], first: bool) -> bool {
+    if !first {
+        out.push(0x00);
+        out.push(0x01);
+    }
+    for &b in seg {
+        if b == 0x00 {
+            out.push(0x00);
+            out.push(0xFF);
+        } else {
+            out.push(b);
+        }
+        if out.len() + 2 > MAX_DOC_PATH_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
 /// Encodes `path` into its canonical order-preserving escaped form ending in
 /// `[0x00, 0x00]`.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn encode_path(path: &[&str]) -> Result<Vec<u8>, DocError> {
     if path.is_empty() {
         return Err(DocError::EmptyPath);
@@ -143,20 +182,8 @@ fn encode_path(path: &[&str]) -> Result<Vec<u8>, DocError> {
     }
     let mut out = Vec::new();
     for (idx, seg) in path.iter().enumerate() {
-        if idx > 0 {
-            out.push(0x00);
-            out.push(0x01);
-        }
-        for &b in seg.as_bytes() {
-            if b == 0x00 {
-                out.push(0x00);
-                out.push(0xFF);
-            } else {
-                out.push(b);
-            }
-            if out.len() + 2 > MAX_DOC_PATH_BYTES {
-                return Err(DocError::KeyTooLarge);
-            }
+        if !append_escaped_seg(&mut out, seg.as_bytes(), idx == 0) {
+            return Err(DocError::KeyTooLarge);
         }
     }
     out.push(0x00);
@@ -167,28 +194,70 @@ fn encode_path(path: &[&str]) -> Result<Vec<u8>, DocError> {
     Ok(out)
 }
 
-fn encode_lww_key(escaped_path: &[u8]) -> Result<Vec<u8>, DocError> {
-    let mut key = Vec::with_capacity(escaped_path.len() + 1);
+/// Parses a binary staged path `[seg_count: u8]([seg_len: u32_le][utf8])*`
+/// directly into `(escaped_path, trailing_bytes)` without allocating `Vec<&str>`
+/// or pulling in `core::str::from_utf8` SIMD tables.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn escape_staged_path(mut raw: &[u8]) -> Result<(Vec<u8>, &[u8]), DocError> {
+    if raw.is_empty() {
+        return Err(DocError::EmptyPath);
+    }
+    let count = usize::from(raw[0]);
+    raw = &raw[1..];
+    if count == 0 {
+        return Err(DocError::EmptyPath);
+    }
+    if count > MAX_DOC_DEPTH {
+        return Err(DocError::MaxDepthExceeded);
+    }
+    let mut out = Vec::new();
+    for idx in 0..count {
+        if raw.len() < 4 {
+            return Err(DocError::EmptyPath);
+        }
+        let slen = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        raw = &raw[4..];
+        if slen > raw.len() || !is_valid_utf8(&raw[..slen]) {
+            return Err(DocError::EmptyPath);
+        }
+        if !append_escaped_seg(&mut out, &raw[..slen], idx == 0) {
+            return Err(DocError::KeyTooLarge);
+        }
+        raw = &raw[slen..];
+    }
+    out.push(0x00);
+    out.push(0x00);
+    if out.len() > MAX_DOC_PATH_BYTES {
+        return Err(DocError::KeyTooLarge);
+    }
+    Ok((out, raw))
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn encode_field_key_raw(escaped_path: &[u8], kind: u8, elem: &[u8]) -> Result<Vec<u8>, DocError> {
+    if kind == FIELD_KIND_SET && elem.len() > MAX_DOC_SET_ELEM_BYTES {
+        return Err(DocError::KeyTooLarge);
+    }
+    let mut key = Vec::with_capacity(escaped_path.len() + 1 + elem.len());
     key.extend_from_slice(escaped_path);
-    key.push(FIELD_KIND_LWW);
+    key.push(kind);
+    key.extend_from_slice(elem);
     if key.len() > MAX_DOC_KEY_BYTES {
         return Err(DocError::KeyTooLarge);
     }
     Ok(key)
 }
 
+fn encode_lww_key(escaped_path: &[u8]) -> Result<Vec<u8>, DocError> {
+    encode_field_key_raw(escaped_path, FIELD_KIND_LWW, &[])
+}
+
+fn encode_set_key_bytes(escaped_path: &[u8], elem: &[u8]) -> Result<Vec<u8>, DocError> {
+    encode_field_key_raw(escaped_path, FIELD_KIND_SET, elem)
+}
+
 fn encode_set_key(escaped_path: &[u8], elem: &str) -> Result<Vec<u8>, DocError> {
-    if elem.len() > MAX_DOC_SET_ELEM_BYTES {
-        return Err(DocError::KeyTooLarge);
-    }
-    let mut key = Vec::with_capacity(escaped_path.len() + 1 + elem.len());
-    key.extend_from_slice(escaped_path);
-    key.push(FIELD_KIND_SET);
-    key.extend_from_slice(elem.as_bytes());
-    if key.len() > MAX_DOC_KEY_BYTES {
-        return Err(DocError::KeyTooLarge);
-    }
-    Ok(key)
+    encode_set_key_bytes(escaped_path, elem.as_bytes())
 }
 
 /// Decodes a canonical escaped path (ending in `[0x00, 0x00]`) into its UTF-8 segments.
@@ -238,45 +307,43 @@ fn decode_path_segments(escaped: &[u8]) -> Result<Vec<String>, WireError> {
     Err(WireError::InvalidData)
 }
 
-/// Validates and splits a `fields` key into `(escaped_path, kind, set_elem_bytes)`.
+/// Validates and splits a `fields` key into `(escaped_path, kind, set_elem_bytes)`
+/// without heap allocation (`0x00` is a standalone 1-byte UTF-8 scalar, so each
+/// non-NUL run between escapes is validated directly in place).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn decode_field_key(key: &[u8]) -> Result<(&[u8], u8, &[u8]), WireError> {
     if key.len() < 3 || key.len() > MAX_DOC_KEY_BYTES {
         return Err(WireError::InvalidData);
     }
     let mut idx = 0usize;
+    let mut run_start = 0usize;
     let mut seg_count = 0usize;
-    let mut cur_seg: Vec<u8> = Vec::new();
     let term_end = loop {
         if idx >= key.len() {
             return Err(WireError::InvalidData);
         }
-        let b = key[idx];
-        idx += 1;
-        if b != 0x00 {
-            cur_seg.push(b);
+        if key[idx] != 0x00 {
+            idx += 1;
             continue;
         }
-        if idx >= key.len() {
+        if !is_valid_utf8(&key[run_start..idx]) {
+            return Err(WireError::InvalidUtf8);
+        }
+        if idx + 1 >= key.len() {
             return Err(WireError::InvalidData);
         }
-        let next = key[idx];
-        idx += 1;
+        let next = key[idx + 1];
+        idx += 2;
+        run_start = idx;
         match next {
-            0xFF => cur_seg.push(0x00),
+            0xFF => {}
             0x01 => {
-                if core::str::from_utf8(&cur_seg).is_err() {
-                    return Err(WireError::InvalidUtf8);
-                }
-                cur_seg.clear();
                 seg_count += 1;
                 if seg_count >= MAX_DOC_DEPTH {
                     return Err(WireError::InvalidData);
                 }
             }
             0x00 => {
-                if core::str::from_utf8(&cur_seg).is_err() {
-                    return Err(WireError::InvalidUtf8);
-                }
                 seg_count += 1;
                 if seg_count > MAX_DOC_DEPTH {
                     return Err(WireError::InvalidData);
@@ -303,24 +370,13 @@ fn decode_field_key(key: &[u8]) -> Result<(&[u8], u8, &[u8]), WireError> {
             if rest.len() > MAX_DOC_SET_ELEM_BYTES {
                 return Err(WireError::InvalidData);
             }
-            if core::str::from_utf8(rest).is_err() {
+            if !is_valid_utf8(rest) {
                 return Err(WireError::InvalidUtf8);
             }
             Ok((escaped_path, FIELD_KIND_SET, rest))
         }
         _ => Err(WireError::InvalidData),
     }
-}
-
-/// Returns `true` iff `candidate_escaped` equals `target_escaped` or is a
-/// strict descendant of `target_escaped`.
-fn is_same_or_descendant(candidate_escaped: &[u8], target_escaped: &[u8]) -> bool {
-    let prefix = &target_escaped[..target_escaped.len() - 2];
-    candidate_escaped.len() >= prefix.len() + 2
-        && candidate_escaped.starts_with(prefix)
-        && candidate_escaped[prefix.len()] == 0x00
-        && (candidate_escaped[prefix.len() + 1] == 0x00
-            || candidate_escaped[prefix.len() + 1] == 0x01)
 }
 
 /// Returns `true` iff `candidate_escaped` is a strict descendant of `target_escaped`.
@@ -353,37 +409,100 @@ fn field_key_kind(key: &[u8]) -> u8 {
     key.get(p.len()).copied().unwrap_or(0)
 }
 
-fn encode_wire_path(w: &mut WireWriter, escaped: &[u8]) -> Result<(), WireError> {
-    let segs = decode_path_segments(escaped)?;
-    w.write_usize(segs.len())?;
-    for s in &segs {
-        w.write_str(s)?;
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn for_each_escaped_segment(
+    escaped: &[u8],
+    f: &mut dyn FnMut(&[u8]) -> Result<(), WireError>,
+) -> Result<usize, WireError> {
+    if escaped.len() < 2 || escaped.len() > MAX_DOC_PATH_BYTES {
+        return Err(WireError::InvalidData);
     }
+    let mut cur = Vec::new();
+    let mut count = 0usize;
+    let mut idx = 0usize;
+    while idx < escaped.len() {
+        let b = escaped[idx];
+        idx += 1;
+        if b != 0x00 {
+            cur.push(b);
+            continue;
+        }
+        if idx >= escaped.len() {
+            return Err(WireError::InvalidData);
+        }
+        let next = escaped[idx];
+        idx += 1;
+        match next {
+            0xFF => cur.push(0x00),
+            0x01 => {
+                f(&cur)?;
+                cur.clear();
+                count += 1;
+                if count >= MAX_DOC_DEPTH {
+                    return Err(WireError::InvalidData);
+                }
+            }
+            0x00 => {
+                if idx != escaped.len() {
+                    return Err(WireError::InvalidData);
+                }
+                f(&cur)?;
+                return Ok(count + 1);
+            }
+            _ => return Err(WireError::InvalidData),
+        }
+    }
+    Err(WireError::InvalidData)
+}
+
+fn count_escaped_segments(escaped: &[u8]) -> Result<usize, WireError> {
+    for_each_escaped_segment(escaped, &mut |_| Ok(()))
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn encode_wire_path(w: &mut WireWriter, escaped: &[u8]) -> Result<(), WireError> {
+    let count = count_escaped_segments(escaped)?;
+    w.write_usize(count)?;
+    let _ = for_each_escaped_segment(escaped, &mut |seg| w.write_bytes(seg))?;
     Ok(())
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn decode_wire_path(r: &mut WireReader<'_>) -> Result<Vec<u8>, WireError> {
     let path_len = r.read_len(1)?;
     if path_len == 0 || path_len > MAX_DOC_DEPTH {
         return Err(WireError::InvalidData);
     }
-    let mut segs: Vec<&str> = Vec::with_capacity(path_len);
-    for _ in 0..path_len {
-        let s = r.read_str()?;
-        if s.len() > MAX_DOC_PATH_BYTES {
+    let mut out = Vec::new();
+    for idx in 0..path_len {
+        let seg = r.read_bytes(MAX_DOC_PATH_BYTES)?;
+        if !is_valid_utf8(seg) {
+            return Err(WireError::InvalidUtf8);
+        }
+        if !append_escaped_seg(&mut out, seg, idx == 0) {
             return Err(WireError::InvalidData);
         }
-        segs.push(s);
     }
-    encode_path(&segs).map_err(|_| WireError::InvalidData)
-}
-
-fn ancestor_escaped_paths(path: &[&str]) -> Result<Vec<Vec<u8>>, DocError> {
-    let mut out = Vec::with_capacity(path.len().saturating_sub(1));
-    for len in 1..path.len() {
-        out.push(encode_path(&path[..len])?);
+    out.push(0x00);
+    out.push(0x00);
+    if out.len() > MAX_DOC_PATH_BYTES {
+        return Err(WireError::InvalidData);
     }
     Ok(out)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn decode_wire_path_next(
+    r: &mut WireReader<'_>,
+    prev: Option<&[u8]>,
+) -> Result<Vec<u8>, WireError> {
+    let escaped = decode_wire_path(r)?;
+    if let Some(p) = prev {
+        if escaped.as_slice() <= p {
+            return Err(WireError::InvalidData);
+        }
+    }
+    Ok(escaped)
 }
 
 /// Compact synchronization digest for [`DocMap`] (`WireTag::DocDigest = 0x0B`).
@@ -425,14 +544,9 @@ impl WireDecode for DocDigest {
         let fields = CausalDigest::decode_body(r)?;
         // Minimum per text digest entry: path_len(1) + seg_len(1) + 4 empty ctx(4) + has_orphans(1) = 7 B.
         let text_count = r.read_len(7)?;
-        let mut texts: Vec<(Vec<u8>, FugueDigest)> = Vec::with_capacity(text_count);
+        let mut texts: Vec<(Vec<u8>, FugueDigest)> = Vec::new();
         for _ in 0..text_count {
-            let escaped = decode_wire_path(r)?;
-            if let Some((prev, _)) = texts.last() {
-                if escaped <= *prev {
-                    return Err(WireError::InvalidData);
-                }
-            }
+            let escaped = decode_wire_path_next(r, texts.last().map(|(p, _)| p.as_slice()))?;
             let fd = FugueDigest::decode_body_framed(r)?;
             if fd.is_empty() {
                 return Err(WireError::InvalidData);
@@ -482,15 +596,9 @@ impl WireDecode for DocStabilityReport {
         if field_count > MAX_DOC_TEXT_FIELDS {
             return Err(WireError::CollectionTooLarge);
         }
-        let mut fields: Vec<(Vec<u8>, CausalContext, CausalContext)> =
-            Vec::with_capacity(field_count);
+        let mut fields: Vec<(Vec<u8>, CausalContext, CausalContext)> = Vec::new();
         for _ in 0..field_count {
-            let escaped = decode_wire_path(r)?;
-            if let Some((prev, _, _)) = fields.last() {
-                if escaped <= *prev {
-                    return Err(WireError::InvalidData);
-                }
-            }
+            let escaped = decode_wire_path_next(r, fields.last().map(|(p, _, _)| p.as_slice()))?;
             let (ctx, deleted) = CausalContext::decode_pair(r)?;
             fields.push((escaped, ctx, deleted));
         }
@@ -513,9 +621,12 @@ pub struct DocStabilityTracker {
 impl DocStabilityTracker {
     /// Creates a new document stability tracker for closed membership `peers`.
     pub fn new(peers: impl IntoIterator<Item = ReplicaId>) -> Self {
-        let mut sorted_peers: Vec<ReplicaId> = peers.into_iter().collect();
-        crate::map::compact_sort_by(&mut sorted_peers, Ord::cmp);
-        sorted_peers.dedup();
+        let mut sorted_peers: Vec<ReplicaId> = Vec::new();
+        for peer in peers {
+            if let Err(idx) = sorted_peers.binary_search(&peer) {
+                sorted_peers.insert(idx, peer);
+            }
+        }
         Self {
             peers: sorted_peers,
             trackers: Vec::new(),
@@ -536,6 +647,7 @@ impl DocStabilityTracker {
     /// ignoring any path not present in `local_doc`.
     ///
     /// Returns `true` iff any tracked stability context grew.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn observe_from(
         &mut self,
         sender: ReplicaId,
@@ -563,7 +675,7 @@ impl DocStabilityTracker {
                     if self.trackers.len() >= MAX_DOC_TEXT_FIELDS {
                         continue;
                     }
-                    let mut st = StabilityTracker::new(self.peers.iter().copied());
+                    let mut st = StabilityTracker::from_sorted_peers(&self.peers);
                     let c = st.observe_local(sender, ctx, deleted);
                     self.trackers.insert(idx, (escaped_path.clone(), st));
                     if c {
@@ -622,16 +734,20 @@ impl DocMap {
         self.state_version
     }
 
-    pub(crate) fn has_text_entry(&self, escaped_path: &[u8]) -> bool {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn find_text(&self, escaped_path: &[u8]) -> Result<usize, usize> {
         self.texts
             .binary_search_by(|(p, _)| p.as_slice().cmp(escaped_path))
-            .is_ok()
+    }
+
+    pub(crate) fn has_text_entry(&self, escaped_path: &[u8]) -> bool {
+        self.find_text(escaped_path).is_ok()
     }
 
     /// Returns the number of live leaf paths (LWW scalars, non-empty Sets, and
     /// live Texts with `len() > 0`).
     pub fn len(&self) -> usize {
-        self.live_keys().len()
+        self.live_escaped_paths().len()
     }
 
     /// Returns `true` iff no live LWW scalar, Set element, or visible Text
@@ -660,10 +776,7 @@ impl DocMap {
     /// present (including deleted/pruned shells).
     pub fn text_entry(&self, path: &[&str]) -> Option<&Fugue<char>> {
         let escaped = encode_path(path).ok()?;
-        self.texts
-            .binary_search_by(|(p, _)| p.as_slice().cmp(escaped.as_slice()))
-            .ok()
-            .map(|idx| &self.texts[idx].1)
+        self.find_text(&escaped).ok().map(|idx| &self.texts[idx].1)
     }
 
     /// Returns all currently active [`DocKind`]s at `path` (sorted).
@@ -725,25 +838,262 @@ impl DocMap {
         self.active_kinds(path).len() > 1
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn live_escaped_paths(&self) -> Vec<&[u8]> {
+        // Both `fields.keys()` and `texts` are already strictly sorted by escaped path.
+        let mut out: Vec<&[u8]> = Vec::new();
+        let mut f_iter = self.fields.keys();
+        let mut cur_f = f_iter.next().map(|k| field_key_path(k));
+        let mut t_idx = 0usize;
+        loop {
+            while t_idx < self.texts.len() && self.texts[t_idx].1.is_empty() {
+                t_idx += 1;
+            }
+            let cur_t = self.texts.get(t_idx).map(|(p, _)| p.as_slice());
+            let next = match (cur_f, cur_t) {
+                (Some(fp), Some(tp)) => match fp.cmp(tp) {
+                    Ordering::Less => {
+                        cur_f = f_iter.next().map(|k| field_key_path(k));
+                        fp
+                    }
+                    Ordering::Greater => {
+                        t_idx += 1;
+                        tp
+                    }
+                    Ordering::Equal => {
+                        cur_f = f_iter.next().map(|k| field_key_path(k));
+                        t_idx += 1;
+                        fp
+                    }
+                },
+                (Some(fp), None) => {
+                    cur_f = f_iter.next().map(|k| field_key_path(k));
+                    fp
+                }
+                (None, Some(tp)) => {
+                    t_idx += 1;
+                    tp
+                }
+                (None, None) => break,
+            };
+            if out.last().copied() != Some(next) {
+                out.push(next);
+            }
+        }
+        out
+    }
+
+    /// Writes all live leaf paths in binary `[count: u32_le] ([seg_count: u32_le]
+    /// ([seg_len: u32_le][utf8])*)*` format directly into `out`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn write_live_keys_binary(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let escaped_keys = self.live_escaped_paths();
+        let total = u32::try_from(escaped_keys.len()).map_err(|_| WireError::CollectionTooLarge)?;
+        out.clear();
+        out.extend_from_slice(&total.to_le_bytes());
+        for escaped in escaped_keys {
+            let count_pos = out.len();
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let scount = for_each_escaped_segment(escaped, &mut |seg| {
+                let slen = u32::try_from(seg.len()).map_err(|_| WireError::PayloadTooLarge)?;
+                out.extend_from_slice(&slen.to_le_bytes());
+                out.extend_from_slice(seg);
+                Ok(())
+            })?;
+            let scount_u32 = u32::try_from(scount).map_err(|_| WireError::InvalidData)?;
+            out[count_pos..count_pos + 4].copy_from_slice(&scount_u32.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// Writes all live Set elements at pre-escaped path `escaped` in binary
+    /// `[count: u32_le] ([elem_len: u32_le][utf8])*` format directly into `out`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn write_set_elements_escaped(
+        &self,
+        escaped: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        out.clear();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut count = 0u32;
+        for key in self.fields.keys() {
+            if key.len() > escaped.len()
+                && key.starts_with(escaped)
+                && key[escaped.len()] == FIELD_KIND_SET
+            {
+                let rest = &key[escaped.len() + 1..];
+                let slen = u32::try_from(rest.len()).map_err(|_| WireError::PayloadTooLarge)?;
+                out.extend_from_slice(&slen.to_le_bytes());
+                out.extend_from_slice(rest);
+                count = count.checked_add(1).ok_or(WireError::CollectionTooLarge)?;
+            }
+        }
+        out[0..4].copy_from_slice(&count.to_le_bytes());
+        Ok(())
+    }
+
+    /// Reads the winning LWW scalar payload at a pre-escaped path, if present.
+    pub fn get_lww_escaped(&self, escaped: &[u8]) -> Option<&[u8]> {
+        let key = encode_lww_key(escaped).ok()?;
+        self.fields.get(key.as_slice()).map(Vec::as_slice)
+    }
+
+    /// Writes the visible UTF-8 text at a pre-escaped path directly into `out`.
+    pub fn write_text_utf8_escaped(&self, escaped: &[u8], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let Ok(idx) = self.find_text(escaped) else {
+            return false;
+        };
+        if self.texts[idx].1.is_empty() {
+            return false;
+        }
+        self.texts[idx].1.write_utf8_to(out);
+        true
+    }
+
+    /// Sets an LWW scalar at a pre-escaped path.
+    pub fn put_lww_escaped(
+        &mut self,
+        replica: ReplicaId,
+        escaped: &[u8],
+        value: Vec<u8>,
+        timestamp: u64,
+    ) -> Result<Self, DocError> {
+        if value.len() > MAX_DOC_VALUE_BYTES {
+            return Err(DocError::ValueTooLarge);
+        }
+        let key = encode_lww_key(escaped)?;
+        self.put_field(replica, escaped, key, value, timestamp, DocKind::Lww)
+    }
+
+    /// Inserts UTF-8 validated element bytes into the Set at a pre-escaped path.
+    pub fn set_insert_escaped(
+        &mut self,
+        replica: ReplicaId,
+        escaped: &[u8],
+        elem: &[u8],
+    ) -> Result<Self, DocError> {
+        let key = encode_set_key_bytes(escaped, elem)?;
+        self.put_field(replica, escaped, key, Vec::new(), 0, DocKind::Set)
+    }
+
+    /// Removes UTF-8 validated element bytes from the Set at a pre-escaped path.
+    pub fn set_remove_escaped(&mut self, escaped: &[u8], elem: &[u8]) -> Result<Self, DocError> {
+        let key = encode_set_key_bytes(escaped, elem)?;
+        let fields_delta = self.fields.remove(key.as_slice());
+        if !fields_delta.is_bottom() {
+            self.state_version = self.state_version.wrapping_add(1);
+        }
+        Ok(Self {
+            fields: fields_delta,
+            texts: Vec::new(),
+            state_version: 0,
+        })
+    }
+
+    /// Inserts `chars` into the text field at a pre-escaped path.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn text_insert_escaped(
+        &mut self,
+        replica: ReplicaId,
+        escaped: Vec<u8>,
+        index: usize,
+        chars: &[char],
+    ) -> Result<Self, DocError> {
+        let text_delta = match self.find_text(&escaped) {
+            Ok(idx) => {
+                if chars.is_empty() {
+                    let len = self.texts[idx].1.len();
+                    if index > len {
+                        return Err(DocError::Fugue(FugueError::IndexOutOfBounds { index, len }));
+                    }
+                    return Ok(Self::bottom());
+                }
+                self.texts[idx].1.insert_slice(replica, index, chars)?
+            }
+            Err(i) => {
+                if index > 0 {
+                    return Err(DocError::Fugue(FugueError::IndexOutOfBounds {
+                        index,
+                        len: 0,
+                    }));
+                }
+                if chars.is_empty() {
+                    return Ok(Self::bottom());
+                }
+                let mut f = Fugue::new();
+                let td = f.insert_slice(replica, 0, chars)?;
+                self.texts.insert(i, (escaped.clone(), f));
+                td
+            }
+        };
+        let (fields_delta, mut text_deltas) = self.retire_conflicts(&escaped, Some(DocKind::Text));
+        let insert_at = text_deltas.partition_point(|(p, _)| p.as_slice() < escaped.as_slice());
+        text_deltas.insert(insert_at, (escaped, text_delta));
+        self.state_version = self.state_version.wrapping_add(1);
+        Ok(Self {
+            fields: fields_delta,
+            texts: text_deltas,
+            state_version: 0,
+        })
+    }
+
+    /// Deletes the visible character at `index` in the text field at a pre-escaped path.
+    pub fn text_delete_escaped(
+        &mut self,
+        escaped: Vec<u8>,
+        index: usize,
+    ) -> Result<Self, DocError> {
+        let Ok(idx) = self.find_text(&escaped) else {
+            return Err(DocError::Fugue(FugueError::IndexOutOfBounds {
+                index,
+                len: 0,
+            }));
+        };
+        let delta = self.texts[idx].1.delete(index)?;
+        self.state_version = self.state_version.wrapping_add(1);
+        Ok(Self {
+            fields: LwwMap::new(),
+            texts: vec![(escaped, delta)],
+            state_version: 0,
+        })
+    }
+
+    /// Observed-remove deletion of a pre-escaped path and its descendants.
+    #[must_use]
+    pub fn remove_path_escaped(&mut self, escaped: &[u8]) -> Self {
+        let (fields_delta, text_deltas) = self.retire_conflicts(escaped, None);
+        if !fields_delta.is_bottom() || !text_deltas.is_empty() {
+            self.state_version = self.state_version.wrapping_add(1);
+        }
+        Self {
+            fields: fields_delta,
+            texts: text_deltas,
+            state_version: 0,
+        }
+    }
+
+    /// Writes all live Set elements at `path` in binary `[count: u32_le]
+    /// ([elem_len: u32_le][utf8])*` format directly into `out`.
+    pub fn write_set_elements_binary(
+        &self,
+        path: &[&str],
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        let Ok(escaped) = encode_path(path) else {
+            out.clear();
+            out.extend_from_slice(&0u32.to_le_bytes());
+            return Ok(());
+        };
+        self.write_set_elements_escaped(&escaped, out)
+    }
+
     /// Returns all live leaf paths in canonical ascending escaped-path order.
     ///
     /// Deleted or pruned text shells with `len() == 0` are excluded.
     pub fn live_keys(&self) -> Vec<Vec<String>> {
-        let mut escaped_keys: Vec<&[u8]> = Vec::new();
-        for key in self.fields.keys() {
-            let kp = field_key_path(key);
-            if escaped_keys.last().copied() != Some(kp) {
-                escaped_keys.push(kp);
-            }
-        }
-        for (tp, fugue) in &self.texts {
-            if !fugue.is_empty() {
-                escaped_keys.push(tp.as_slice());
-            }
-        }
-        crate::map::compact_sort_by(&mut escaped_keys, Ord::cmp);
-        escaped_keys.dedup();
-        escaped_keys
+        self.live_escaped_paths()
             .into_iter()
             .filter_map(|p| decode_path_segments(p).ok())
             .collect()
@@ -752,8 +1102,7 @@ impl DocMap {
     /// Reads the winning LWW scalar payload at `path`, if present.
     pub fn get_lww(&self, path: &[&str]) -> Option<&[u8]> {
         let escaped = encode_path(path).ok()?;
-        let key = encode_lww_key(&escaped).ok()?;
-        self.fields.get(&key).map(Vec::as_slice)
+        self.get_lww_escaped(&escaped)
     }
 
     /// Returns all live Set elements at `path` in strictly ascending UTF-8 order.
@@ -783,7 +1132,23 @@ impl DocMap {
         let Ok(key) = encode_set_key(&escaped, elem) else {
             return false;
         };
-        self.fields.contains_key(&key)
+        self.fields.contains_key(key.as_slice())
+    }
+
+    /// Writes the visible UTF-8 text at `path` directly into `out` without
+    /// allocating an intermediate `String`, returning `true` iff a non-empty
+    /// text exists at `path`.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn write_text_utf8(&self, path: &[&str], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let Some(fugue) = self.text_entry(path) else {
+            return false;
+        };
+        if fugue.is_empty() {
+            return false;
+        }
+        fugue.write_utf8_to(out);
+        true
     }
 
     /// Returns the live visible UTF-8 string of the text field at `path`, or
@@ -802,35 +1167,38 @@ impl DocMap {
     /// - any strict descendant under `escaped_path`,
     /// - any conflicting kind directly at `escaped_path`,
     /// - any non-map entry (`Lww`, `Set`, `Text`) directly at a strict ancestor
-    ///   in `ancestors`.
+    ///   prefix of `escaped_path` (checked in `O(1)` via `is_strict_descendant(escaped_path, kp)`).
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn retire_conflicts(
         &mut self,
         escaped_path: &[u8],
-        ancestors: &[Vec<u8>],
-        keep_kind: DocKind,
+        keep_kind: Option<DocKind>,
     ) -> (LwwMap<Vec<u8>, Vec<u8>>, TextEntries) {
-        let fields_retire = self.fields.remove_where(|key| {
+        let fields_retire = self.fields.remove_where(&mut |key| {
             let kp = field_key_path(key);
             if is_strict_descendant(kp, escaped_path) {
+                return true;
+            }
+            if keep_kind.is_some() && is_strict_descendant(escaped_path, kp) {
                 return true;
             }
             if kp == escaped_path {
                 let kind = field_key_kind(key);
                 return match keep_kind {
-                    DocKind::Lww => kind != FIELD_KIND_LWW,
-                    DocKind::Set => kind != FIELD_KIND_SET,
-                    DocKind::Text | DocKind::Map => true,
+                    Some(DocKind::Lww) => kind != FIELD_KIND_LWW,
+                    Some(DocKind::Set) => kind != FIELD_KIND_SET,
+                    Some(DocKind::Text | DocKind::Map) | None => true,
                 };
             }
-            ancestors.iter().any(|anc| anc.as_slice() == kp)
+            false
         });
 
         let mut text_deltas: Vec<(Vec<u8>, Fugue<char>)> = Vec::new();
         for (tp, fugue) in &mut self.texts {
             let same = tp.as_slice() == escaped_path;
-            let desc = is_strict_descendant(tp, escaped_path);
-            let anc = ancestors.iter().any(|a| a.as_slice() == tp.as_slice());
-            let should_clear = desc || anc || (same && keep_kind != DocKind::Text);
+            let should_clear = is_strict_descendant(tp, escaped_path)
+                || (keep_kind.is_some() && is_strict_descendant(escaped_path, tp))
+                || (same && keep_kind != Some(DocKind::Text));
             if should_clear {
                 let d = fugue.clear();
                 if !d.is_bottom() {
@@ -839,6 +1207,30 @@ impl DocMap {
             }
         }
         (fields_retire, text_deltas)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn put_field(
+        &mut self,
+        replica: ReplicaId,
+        escaped: &[u8],
+        key: Vec<u8>,
+        value: Vec<u8>,
+        timestamp: u64,
+        keep_kind: DocKind,
+    ) -> Result<Self, DocError> {
+        if self.fields.context().max_seq(replica) == u64::MAX {
+            return Err(DocError::Context(ContextError::SequenceOverflow(replica)));
+        }
+        let (mut fields_delta, text_deltas) = self.retire_conflicts(escaped, Some(keep_kind));
+        let put_delta = self.fields.put(replica, key, value, timestamp)?;
+        fields_delta.join(&put_delta);
+        self.state_version = self.state_version.wrapping_add(1);
+        Ok(Self {
+            fields: fields_delta,
+            texts: text_deltas,
+            state_version: 0,
+        })
     }
 
     /// Sets an LWW scalar at `path`, causally retiring any locally observed
@@ -850,26 +1242,8 @@ impl DocMap {
         value: Vec<u8>,
         timestamp: u64,
     ) -> Result<Self, DocError> {
-        if value.len() > MAX_DOC_VALUE_BYTES {
-            return Err(DocError::ValueTooLarge);
-        }
         let escaped = encode_path(path)?;
-        let key = encode_lww_key(&escaped)?;
-        let ancestors = ancestor_escaped_paths(path)?;
-        // Check sequence overflow before retiring anything so local mutation stays atomic.
-        if self.fields.context().max_seq(replica) == u64::MAX {
-            return Err(DocError::Context(ContextError::SequenceOverflow(replica)));
-        }
-        let (mut fields_delta, text_deltas) =
-            self.retire_conflicts(&escaped, &ancestors, DocKind::Lww);
-        let put_delta = self.fields.put(replica, key, value, timestamp)?;
-        fields_delta.join(&put_delta);
-        self.state_version = self.state_version.wrapping_add(1);
-        Ok(Self {
-            fields: fields_delta,
-            texts: text_deltas,
-            state_version: 0,
-        })
+        self.put_lww_escaped(replica, &escaped, value, timestamp)
     }
 
     /// Inserts `elem` into the Add-Wins Set at `path`, causally retiring
@@ -881,36 +1255,13 @@ impl DocMap {
         elem: &str,
     ) -> Result<Self, DocError> {
         let escaped = encode_path(path)?;
-        let key = encode_set_key(&escaped, elem)?;
-        let ancestors = ancestor_escaped_paths(path)?;
-        if self.fields.context().max_seq(replica) == u64::MAX {
-            return Err(DocError::Context(ContextError::SequenceOverflow(replica)));
-        }
-        let (mut fields_delta, text_deltas) =
-            self.retire_conflicts(&escaped, &ancestors, DocKind::Set);
-        let put_delta = self.fields.put(replica, key, Vec::new(), 0)?;
-        fields_delta.join(&put_delta);
-        self.state_version = self.state_version.wrapping_add(1);
-        Ok(Self {
-            fields: fields_delta,
-            texts: text_deltas,
-            state_version: 0,
-        })
+        self.set_insert_escaped(replica, &escaped, elem.as_bytes())
     }
 
     /// Removes `elem` from the Set at `path`, returning the minimal delta.
     pub fn set_remove(&mut self, path: &[&str], elem: &str) -> Result<Self, DocError> {
         let escaped = encode_path(path)?;
-        let key = encode_set_key(&escaped, elem)?;
-        let fields_delta = self.fields.remove(&key);
-        if !fields_delta.is_bottom() {
-            self.state_version = self.state_version.wrapping_add(1);
-        }
-        Ok(Self {
-            fields: fields_delta,
-            texts: Vec::new(),
-            state_version: 0,
-        })
+        self.set_remove_escaped(&escaped, elem.as_bytes())
     }
 
     /// Inserts a single character `ch` at visible `index` in the text field at
@@ -936,114 +1287,196 @@ impl DocMap {
         chars: &[char],
     ) -> Result<Self, DocError> {
         let escaped = encode_path(path)?;
-        let ancestors = ancestor_escaped_paths(path)?;
-        let pos = self
-            .texts
-            .binary_search_by(|(p, _)| p.as_slice().cmp(escaped.as_slice()));
-        let cur_len = match pos {
-            Ok(idx) => self.texts[idx].1.len(),
-            Err(_) => 0,
-        };
-        if index > cur_len {
-            return Err(DocError::Fugue(FugueError::IndexOutOfBounds {
-                index,
-                len: cur_len,
-            }));
-        }
-        if chars.is_empty() {
-            return Ok(Self::bottom());
-        }
-        if let Ok(idx) = pos {
-            let count = u64::try_from(chars.len()).unwrap_or(u64::MAX);
-            if self.texts[idx]
-                .1
-                .context()
-                .max_seq(replica)
-                .checked_add(count)
-                .is_none()
-            {
-                return Err(DocError::Context(ContextError::SequenceOverflow(replica)));
-            }
-        }
-        let (fields_delta, mut text_deltas) =
-            self.retire_conflicts(&escaped, &ancestors, DocKind::Text);
-
-        let text_delta = if chars.is_empty() {
-            Fugue::bottom()
-        } else {
-            let idx = match self
-                .texts
-                .binary_search_by(|(p, _)| p.as_slice().cmp(escaped.as_slice()))
-            {
-                Ok(i) => i,
-                Err(i) => {
-                    self.texts.insert(i, (escaped.clone(), Fugue::new()));
-                    i
-                }
-            };
-            self.texts[idx].1.insert_slice(replica, index, chars)?
-        };
-        if !text_delta.is_bottom() {
-            match text_deltas.binary_search_by(|(p, _)| p.as_slice().cmp(escaped.as_slice())) {
-                Ok(i) => text_deltas[i].1.join(&text_delta),
-                Err(i) => text_deltas.insert(i, (escaped, text_delta)),
-            }
-        }
-        if !fields_delta.is_bottom() || !text_deltas.is_empty() {
-            self.state_version = self.state_version.wrapping_add(1);
-        }
-        Ok(Self {
-            fields: fields_delta,
-            texts: text_deltas,
-            state_version: 0,
-        })
+        self.text_insert_escaped(replica, escaped, index, chars)
     }
 
     /// Deletes the visible character at `index` in the text field at `path`.
     pub fn text_delete(&mut self, path: &[&str], index: usize) -> Result<Self, DocError> {
         let escaped = encode_path(path)?;
-        let Ok(idx) = self
-            .texts
-            .binary_search_by(|(p, _)| p.as_slice().cmp(escaped.as_slice()))
-        else {
-            return Err(DocError::Fugue(FugueError::IndexOutOfBounds {
-                index,
-                len: 0,
-            }));
-        };
-        let delta = self.texts[idx].1.delete(index)?;
-        self.state_version = self.state_version.wrapping_add(1);
-        Ok(Self {
-            fields: LwwMap::new(),
-            texts: vec![(escaped, delta)],
-            state_version: 0,
-        })
+        self.text_delete_escaped(escaped, index)
     }
 
     /// Observed-remove deletion of `path` and every locally observed descendant
     /// subtree under `path` in `O(n log n)` worst case.
     pub fn remove_path(&mut self, path: &[&str]) -> Result<Self, DocError> {
         let escaped = encode_path(path)?;
-        let fields_delta = self
-            .fields
-            .remove_where(|key| is_same_or_descendant(field_key_path(key), &escaped));
-        let mut text_deltas: Vec<(Vec<u8>, Fugue<char>)> = Vec::new();
-        for (tp, fugue) in &mut self.texts {
-            if is_same_or_descendant(tp, &escaped) {
-                let d = fugue.clear();
-                if !d.is_bottom() {
-                    text_deltas.push((tp.clone(), d));
+        Ok(self.remove_path_escaped(&escaped))
+    }
+
+    /// Streams a deterministic [`DocStabilityReport`] directly to wire bytes
+    /// without cloning intermediate contexts.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn encode_stability_report_to_vec(&self, replica: ReplicaId) -> Result<Vec<u8>, WireError> {
+        let with_tomb = self
+            .texts
+            .iter()
+            .filter(|(_, f)| f.tombstone_count() > 0)
+            .count();
+        let mut tomb_quota = with_tomb.min(MAX_DOC_TEXT_FIELDS);
+        let mut clean_quota = MAX_DOC_TEXT_FIELDS.saturating_sub(tomb_quota);
+        let count = self.texts.len().min(MAX_DOC_TEXT_FIELDS);
+        let mut w = WireWriter::begin(WireTag::DocStabilityReport)?;
+        w.write_u64(replica)?;
+        w.write_usize(count)?;
+        for (p, f) in &self.texts {
+            let take = if f.tombstone_count() > 0 {
+                if tomb_quota > 0 {
+                    tomb_quota -= 1;
+                    true
+                } else {
+                    false
                 }
+            } else if clean_quota > 0 {
+                clean_quota -= 1;
+                true
+            } else {
+                false
+            };
+            if take {
+                encode_wire_path(&mut w, p)?;
+                f.context().encode_body(&mut w)?;
+                f.deleted_context().encode_body(&mut w)?;
             }
         }
-        if !fields_delta.is_bottom() || !text_deltas.is_empty() {
-            self.state_version = self.state_version.wrapping_add(1);
+        Ok(w.into_bytes())
+    }
+
+    /// Streams this document's [`DocDigest`] (optionally restricted to `buckets`
+    /// at `depth`) directly to wire bytes in a single pass.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn encode_digest_to_vec(&self, filter: Option<(u8, &[u16])>) -> Result<Vec<u8>, WireError> {
+        let mut w = WireWriter::begin(WireTag::DocDigest)?;
+        let live = self.fields.live_context();
+        match filter {
+            None => {
+                self.fields.context().encode_body(&mut w)?;
+                live.encode_body(&mut w)?;
+            }
+            Some((depth, buckets)) => {
+                self.fields
+                    .context()
+                    .filter_buckets(depth, buckets)
+                    .encode_body(&mut w)?;
+                live.filter_buckets(depth, buckets).encode_body(&mut w)?;
+            }
         }
-        Ok(Self {
-            fields: fields_delta,
-            texts: text_deltas,
-            state_version: 0,
-        })
+        let mut w_entries = WireWriter::new();
+        let mut count = 0usize;
+        for (p, f) in &self.texts {
+            let mut fd = f.digest();
+            if let Some((depth, buckets)) = filter {
+                fd = Fugue::<char>::filter_digest_buckets(&fd, depth, buckets);
+            }
+            if !fd.is_empty() {
+                encode_wire_path(&mut w_entries, p)?;
+                fd.encode_body_framed(&mut w_entries)?;
+                count += 1;
+            }
+        }
+        w.write_usize(count)?;
+        w.write_raw_bytes(&w_entries.into_bytes())?;
+        Ok(w.into_bytes())
+    }
+
+    /// Reconstructs a peer's full [`DocDigest`] by combining `self` outside
+    /// `buckets` with `peer_slice` inside `buckets` in one pass.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn reconstruct_peer_digest(
+        &self,
+        depth: u8,
+        buckets: &[u16],
+        peer_slice: DocDigest,
+    ) -> DocDigest {
+        let fields = CausalDigest {
+            ctx: self
+                .fields
+                .context()
+                .exclude_buckets(depth, buckets)
+                .union(&peer_slice.fields.ctx),
+            live: self
+                .fields
+                .live_context()
+                .exclude_buckets(depth, buckets)
+                .union(&peer_slice.fields.live),
+        };
+        let mut texts = peer_slice.texts;
+        for (p, f) in &self.texts {
+            let ex = Fugue::<char>::exclude_digest_buckets(&f.digest(), depth, buckets);
+            if ex.is_empty() {
+                continue;
+            }
+            match texts.binary_search_by(|(tp, _)| tp.as_slice().cmp(p.as_slice())) {
+                Ok(idx) => texts[idx].1 = Fugue::<char>::union_digests(&texts[idx].1, &ex),
+                Err(idx) => texts.insert(idx, (p.clone(), ex)),
+            }
+        }
+        DocDigest { fields, texts }
+    }
+
+    /// Builds the normative `DocMap` Merkle tree directly from `self` without
+    /// cloning an intermediate `DocDigest`.
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    pub fn merkle_tree_direct(&self, depth: u8) -> Result<ContextMerkle, SyncError> {
+        if depth == 0 || depth > MAX_MERKLE_DEPTH {
+            return Err(SyncError::InvalidDepth);
+        }
+        let leaf_count = 1usize << depth;
+        let leaf_offset = leaf_count - 1;
+        let mut nodes = vec![[0u8; 32]; leaf_offset + leaf_count];
+        let fields_live = self.fields.live_context();
+        for b in 0..leaf_count {
+            #[allow(clippy::cast_possible_truncation)]
+            let b16 = b as u16;
+            let mut h = Sha256::new();
+            h.update(DOC_LEAF_DOMAIN);
+            h.update(&[WireTag::DocMap as u8, depth]);
+            h.update(&b16.to_le_bytes());
+            h.update_ranges_for_bucket(self.fields.context().ranges(), depth, b16);
+            h.update_ranges_for_bucket(fields_live.ranges(), depth, b16);
+
+            let mut active_count = 0usize;
+            for (_, f) in &self.texts {
+                // `pruned ⊆ ctx` and `orphans ⊆ ctx`, so checking `[ctx, deleted, cleared_ro]`
+                // is exact for active_texts(b) without computing `orphan_context()` twice.
+                if fugue_ctxs_have_bucket(
+                    &[f.context(), f.deleted_context(), f.cleared_ro_context()],
+                    depth,
+                    b16,
+                ) {
+                    active_count += 1;
+                }
+            }
+            h.update_uleb_usize(active_count);
+            for (escaped_path, f) in &self.texts {
+                if !fugue_ctxs_have_bucket(
+                    &[f.context(), f.deleted_context(), f.cleared_ro_context()],
+                    depth,
+                    b16,
+                ) {
+                    continue;
+                }
+                let orphans = f.orphan_context();
+                let seg_count = count_escaped_segments(escaped_path)?;
+                h.update_uleb_usize(seg_count);
+                let _ = for_each_escaped_segment(escaped_path, &mut |seg| {
+                    h.update_uleb_usize(seg.len());
+                    h.update(seg);
+                    Ok(())
+                })?;
+                for ctx in [
+                    f.context(),
+                    f.deleted_context(),
+                    f.pruned_context(),
+                    f.cleared_ro_context(),
+                    &orphans,
+                ] {
+                    h.update_ranges_for_bucket(ctx.ranges(), depth, b16);
+                }
+            }
+            nodes[leaf_offset + b] = h.finalize();
+        }
+        Ok(ContextMerkle::finish_internal_nodes(depth, nodes))
     }
 
     /// Produces a deterministic [`DocStabilityReport`] for 2-round tombstone GC
@@ -1053,37 +1486,44 @@ impl DocMap {
     /// selects deterministically by prioritizing entries with tombstones
     /// (`(tombstone_count() == 0, canonical_path)`) up to [`MAX_DOC_TEXT_FIELDS`],
     /// then sorts selected entries in canonical path order.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn stability_report(&self, replica: ReplicaId) -> DocStabilityReport {
-        if self.texts.len() <= MAX_DOC_TEXT_FIELDS {
-            let fields = self
-                .texts
-                .iter()
-                .map(|(p, f)| (p.clone(), f.context().clone(), f.deleted_context().clone()))
-                .collect();
-            return DocStabilityReport { replica, fields };
-        }
-        let mut order: Vec<(bool, usize)> = self
+        // `self.texts` is already in strictly ascending canonical escaped-path order.
+        // Selecting up to `MAX_DOC_TEXT_FIELDS` prioritizing tombstoned entries
+        // preserves canonical order in a single linear pass with zero sorting.
+        let with_tomb = self
             .texts
             .iter()
-            .enumerate()
-            .map(|(i, (_, f))| (f.tombstone_count() == 0, i))
-            .collect();
-        crate::map::compact_sort_by(&mut order, Ord::cmp);
-        order.truncate(MAX_DOC_TEXT_FIELDS);
-        crate::map::compact_sort_by(&mut order, |a, b| a.1.cmp(&b.1));
-        let fields = order
-            .into_iter()
-            .map(|(_, i)| {
-                let (p, f) = &self.texts[i];
-                (p.clone(), f.context().clone(), f.deleted_context().clone())
-            })
-            .collect();
+            .filter(|(_, f)| f.tombstone_count() > 0)
+            .count();
+        let mut tomb_quota = with_tomb.min(MAX_DOC_TEXT_FIELDS);
+        let mut clean_quota = MAX_DOC_TEXT_FIELDS.saturating_sub(tomb_quota);
+        let mut fields = Vec::with_capacity(self.texts.len().min(MAX_DOC_TEXT_FIELDS));
+        for (p, f) in &self.texts {
+            let take = if f.tombstone_count() > 0 {
+                if tomb_quota > 0 {
+                    tomb_quota -= 1;
+                    true
+                } else {
+                    false
+                }
+            } else if clean_quota > 0 {
+                clean_quota -= 1;
+                true
+            } else {
+                false
+            };
+            if take {
+                fields.push((p.clone(), f.context().clone(), f.deleted_context().clone()));
+            }
+        }
         DocStabilityReport { replica, fields }
     }
 
     /// Runs decentralized 2-round causal tombstone compaction across all tracked
     /// text fields in `O(n log n)`, returning the minimal GC delta.
     #[must_use]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn compact_tombstones(&mut self, tracker: &DocStabilityTracker) -> Self {
         let mut gc_texts: Vec<(Vec<u8>, Fugue<char>)> = Vec::new();
         for (tp, fugue) in &mut self.texts {
@@ -1108,13 +1548,10 @@ impl DocMap {
     /// weighted bytes, returning `(delta, complete)`.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn delta_since_bounded(&self, peer: &DocDigest, budget: usize) -> (Self, bool) {
+        let weight_fn: fn(&Vec<u8>, &LwwValue<Vec<u8>>) -> usize = byte_map_wire_weight;
         let (fields_delta, fields_complete) =
             self.fields
-                .delta_since_bounded(&peer.fields, budget, |k, lv| {
-                    k.len()
-                        .saturating_add(lv.value.len())
-                        .saturating_add(SYNC_DOT_ITEM_OVERHEAD)
-                });
+                .delta_since_bounded(&peer.fields, budget, weight_fn);
         if !fields_complete {
             return (
                 Self {
@@ -1128,29 +1565,34 @@ impl DocMap {
         let mut used = if fields_delta.is_bottom() {
             0
         } else {
-            fields_delta.sync_weight().max(SYNC_DOT_ITEM_OVERHEAD)
+            fields_delta
+                .len()
+                .saturating_mul(SYNC_DOT_ITEM_OVERHEAD)
+                .max(SYNC_DOT_ITEM_OVERHEAD)
         };
         let mut complete = true;
         let mut delta_texts: Vec<(Vec<u8>, Fugue<char>)> = Vec::new();
         let empty_fd = FugueDigest::default();
+        let fugue_weight_fn: fn(&FugueNode<char>) -> usize = fugue_char_wire_weight;
 
         for (tp, fugue) in &self.texts {
             let peer_fd = peer.text_digest(tp).unwrap_or(&empty_fd);
-            if fugue.digest() == *peer_fd {
+            let remaining = budget.saturating_sub(used);
+            let text_budget = remaining.max(SYNC_FUGUE_NODE_WEIGHT);
+            let (td, t_complete) = fugue.delta_since_bounded(peer_fd, text_budget, fugue_weight_fn);
+            if td.is_bottom() && t_complete {
                 continue;
             }
-            let remaining = budget.saturating_sub(used);
             if used > 0 && remaining < SYNC_FUGUE_NODE_WEIGHT.saturating_add(tp.len()) {
                 complete = false;
                 break;
             }
-            let text_budget = remaining.max(SYNC_FUGUE_NODE_WEIGHT);
-            let (td, t_complete) =
-                fugue.delta_since_bounded(peer_fd, text_budget, |_| SYNC_FUGUE_NODE_WEIGHT);
             if !td.is_bottom() {
-                used = used
-                    .saturating_add(td.sync_weight())
-                    .saturating_add(tp.len());
+                let td_w = td
+                    .node_count()
+                    .saturating_mul(SYNC_FUGUE_NODE_WEIGHT)
+                    .max(CausalContext::MAX_INTERVAL_WIRE_BYTES);
+                used = used.saturating_add(td_w).saturating_add(tp.len());
                 delta_texts.push((tp.clone(), td));
             }
             if !t_complete {
@@ -1186,6 +1628,18 @@ impl JoinSemilattice for DocMap {
         }
         self.fields.join(&other.fields);
 
+        #[cfg(target_arch = "wasm32")]
+        for (pb, fb) in &other.texts {
+            if fb.is_bottom() {
+                continue;
+            }
+            match self.find_text(pb) {
+                Ok(idx) => self.texts[idx].1.join(fb),
+                Err(idx) => self.texts.insert(idx, (pb.clone(), fb.clone())),
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
         if !other.texts.is_empty() {
             let a = core::mem::take(&mut self.texts);
             let b = &other.texts;
@@ -1243,18 +1697,13 @@ impl DeltaCrdt for DocMap {
     type Digest = DocDigest;
 
     fn digest(&self) -> Self::Digest {
-        let texts = self
-            .texts
-            .iter()
-            .filter_map(|(p, f)| {
-                let fd = f.digest();
-                if fd.is_empty() {
-                    None
-                } else {
-                    Some((p.clone(), fd))
-                }
-            })
-            .collect();
+        let mut texts = Vec::new();
+        for (p, f) in &self.texts {
+            let fd = f.digest();
+            if !fd.is_empty() {
+                texts.push((p.clone(), fd));
+            }
+        }
         DocDigest {
             fields: self.fields.digest(),
             texts,
@@ -1316,14 +1765,9 @@ impl WireDecode for DocMap {
         }
         // Minimum per text entry: path_len(1) + seg_len(1) + fugue(5) = 7 B.
         let text_count = r.read_len(7)?;
-        let mut texts: Vec<(Vec<u8>, Fugue<char>)> = Vec::with_capacity(text_count);
+        let mut texts: Vec<(Vec<u8>, Fugue<char>)> = Vec::new();
         for _ in 0..text_count {
-            let escaped = decode_wire_path(r)?;
-            if let Some((prev, _)) = texts.last() {
-                if escaped <= *prev {
-                    return Err(WireError::InvalidData);
-                }
-            }
+            let escaped = decode_wire_path_next(r, texts.last().map(|(p, _)| p.as_slice()))?;
             let fugue = Fugue::<char>::decode_body(r)?;
             if fugue.is_bottom() {
                 return Err(WireError::InvalidData);
@@ -1345,6 +1789,7 @@ impl WireDecode for DocMap {
 /// (including empty shells with `len() == 0`) that has at least one of its five
 /// `FugueDigest` contexts non-empty after restriction to bucket `b`, in
 /// canonical escaped-path order.
+#[allow(clippy::too_many_lines)]
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn build_doc_merkle(depth: u8, digest: &DocDigest) -> Result<ContextMerkle, SyncError> {
     if depth == 0 || depth > MAX_MERKLE_DEPTH {
@@ -1352,99 +1797,165 @@ fn build_doc_merkle(depth: u8, digest: &DocDigest) -> Result<ContextMerkle, Sync
     }
     let leaf_count = 1usize << depth;
 
-    // 1. Bucketize fields.ctx and fields.live in two linear passes.
-    let mut field_ctx_buckets: Vec<Vec<(ReplicaId, u64, u64)>> = vec![Vec::new(); leaf_count];
-    bucketize_context(&digest.fields.ctx, depth, &mut field_ctx_buckets);
-    let mut field_live_buckets: Vec<Vec<(ReplicaId, u64, u64)>> = vec![Vec::new(); leaf_count];
-    bucketize_context(&digest.fields.live, depth, &mut field_live_buckets);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let leaf_offset = leaf_count - 1;
+        let mut nodes = vec![[0u8; 32]; leaf_offset + leaf_count];
+        for b in 0..leaf_count {
+            #[allow(clippy::cast_possible_truncation)]
+            let b16 = b as u16;
+            let mut h = Sha256::new();
+            h.update(DOC_LEAF_DOMAIN);
+            h.update(&[WireTag::DocMap as u8, depth]);
+            h.update(&b16.to_le_bytes());
+            h.update_ranges_for_bucket(digest.fields.ctx.ranges(), depth, b16);
+            h.update_ranges_for_bucket(digest.fields.live.ranges(), depth, b16);
 
-    // 2. For each text entry in canonical escaped-path order, collect its active
-    //    buckets and the 5 bucket-restricted range slices.
-    let mut per_bucket_texts: Vec<Vec<TextBucketRanges>> = vec![Vec::new(); leaf_count];
-    let mut decoded_paths: Vec<Vec<String>> = Vec::with_capacity(digest.texts.len());
-    for (text_idx, (escaped_path, fd)) in digest.texts.iter().enumerate() {
-        let segs = decode_path_segments(escaped_path)?;
-        decoded_paths.push(segs);
-
-        let ctxs = [
-            &fd.ctx,
-            &fd.deleted,
-            &fd.pruned,
-            &fd.cleared_ro,
-            &fd.orphans,
-        ];
-        // Identify buckets that receive at least one interval from any of the 5 contexts.
-        let mut active_mask = [0u64; 4];
-        for ctx in ctxs {
-            let mut last: Option<ReplicaId> = None;
-            for &(r, _, _) in ctx.ranges() {
-                if last == Some(r) {
+            let mut active_count = 0usize;
+            for (_, fd) in &digest.texts {
+                if fugue_digest_has_bucket(fd, depth, b16) {
+                    active_count += 1;
+                }
+            }
+            h.update_uleb_usize(active_count);
+            for (escaped_path, fd) in &digest.texts {
+                if !fugue_digest_has_bucket(fd, depth, b16) {
                     continue;
                 }
-                last = Some(r);
-                let b = bucket_of(r, depth);
-                active_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                let seg_count = count_escaped_segments(escaped_path)?;
+                h.update_uleb_usize(seg_count);
+                let _ = for_each_escaped_segment(escaped_path, &mut |seg| {
+                    h.update_uleb_usize(seg.len());
+                    h.update(seg);
+                    Ok(())
+                })?;
+                for ctx in [
+                    &fd.ctx,
+                    &fd.deleted,
+                    &fd.pruned,
+                    &fd.cleared_ro,
+                    &fd.orphans,
+                ] {
+                    h.update_ranges_for_bucket(ctx.ranges(), depth, b16);
+                }
             }
+            nodes[leaf_offset + b] = h.finalize();
         }
-        // Populate per-bucket entries only for active buckets.
-        let mut slot_of: Vec<usize> = vec![usize::MAX; leaf_count];
-        for b in 0..leaf_count {
-            if ((active_mask[b >> 6] >> (b & 63)) & 1) != 0 {
-                slot_of[b] = per_bucket_texts[b].len();
-                per_bucket_texts[b].push((
-                    text_idx,
-                    [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-                ));
-            }
-        }
-        for (c_idx, ctx) in ctxs.iter().enumerate() {
-            let mut last: Option<(ReplicaId, usize)> = None;
-            for &(r, lo, hi) in ctx.ranges() {
-                let b = match last {
-                    Some((lr, lb)) if lr == r => lb,
-                    _ => {
-                        let b = usize::from(bucket_of(r, depth));
-                        last = Some((r, b));
-                        b
+        Ok(ContextMerkle::finish_internal_nodes(depth, nodes))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // 1. Bucketize fields.ctx and fields.live in two linear passes.
+        let mut field_ctx_buckets: Vec<Vec<(ReplicaId, u64, u64)>> = vec![Vec::new(); leaf_count];
+        bucketize_context(&digest.fields.ctx, depth, &mut field_ctx_buckets);
+        let mut field_live_buckets: Vec<Vec<(ReplicaId, u64, u64)>> = vec![Vec::new(); leaf_count];
+        bucketize_context(&digest.fields.live, depth, &mut field_live_buckets);
+
+        // 2. For each text entry in canonical escaped-path order, collect its active
+        //    buckets and the 5 bucket-restricted range slices.
+        let mut per_bucket_texts: Vec<Vec<TextBucketRanges>> = vec![Vec::new(); leaf_count];
+        let mut decoded_paths: Vec<Vec<String>> = Vec::with_capacity(digest.texts.len());
+        for (text_idx, (escaped_path, fd)) in digest.texts.iter().enumerate() {
+            let segs = decode_path_segments(escaped_path)?;
+            decoded_paths.push(segs);
+
+            let ctxs = [
+                &fd.ctx,
+                &fd.deleted,
+                &fd.pruned,
+                &fd.cleared_ro,
+                &fd.orphans,
+            ];
+            let mut active_mask = [0u64; 4];
+            for ctx in ctxs {
+                let mut last: Option<ReplicaId> = None;
+                for &(r, _, _) in ctx.ranges() {
+                    if last == Some(r) {
+                        continue;
                     }
-                };
-                let slot = slot_of[b];
-                if slot != usize::MAX {
-                    per_bucket_texts[b][slot].1[c_idx].push((r, lo, hi));
+                    last = Some(r);
+                    let b = bucket_of(r, depth);
+                    active_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                }
+            }
+            let mut slot_of: Vec<usize> = vec![usize::MAX; leaf_count];
+            for b in 0..leaf_count {
+                if ((active_mask[b >> 6] >> (b & 63)) & 1) != 0 {
+                    slot_of[b] = per_bucket_texts[b].len();
+                    per_bucket_texts[b].push((
+                        text_idx,
+                        [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                    ));
+                }
+            }
+            for (c_idx, ctx) in ctxs.iter().enumerate() {
+                let mut last: Option<(ReplicaId, usize)> = None;
+                for &(r, lo, hi) in ctx.ranges() {
+                    let b = match last {
+                        Some((lr, lb)) if lr == r => lb,
+                        _ => {
+                            let b = usize::from(bucket_of(r, depth));
+                            last = Some((r, b));
+                            b
+                        }
+                    };
+                    let slot = slot_of[b];
+                    if slot != usize::MAX {
+                        per_bucket_texts[b][slot].1[c_idx].push((r, lo, hi));
+                    }
                 }
             }
         }
-    }
 
-    // 3. Stream normative DCRD-M1-DOC-LEAF preimage per bucket.
-    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(leaf_count);
-    for b in 0..leaf_count {
-        let mut h = Sha256::new();
-        h.update(DOC_LEAF_DOMAIN);
-        h.update(&[WireTag::DocMap as u8, depth]);
-        #[allow(clippy::cast_possible_truncation)]
-        h.update(&(b as u16).to_le_bytes());
-        h.update_ranges_body(&field_ctx_buckets[b]);
-        h.update_ranges_body(&field_live_buckets[b]);
-        let active = &per_bucket_texts[b];
-        h.update_uleb_usize(active.len());
-        for (text_idx, five_ranges) in active {
-            let segs = &decoded_paths[*text_idx];
-            h.update_uleb_usize(segs.len());
-            for seg in segs {
-                h.update_uleb_usize(seg.len());
-                h.update(seg.as_bytes());
+        // 3. Stream normative DCRD-M1-DOC-LEAF preimage per bucket.
+        let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(leaf_count);
+        for b in 0..leaf_count {
+            let mut h = Sha256::new();
+            h.update(DOC_LEAF_DOMAIN);
+            h.update(&[WireTag::DocMap as u8, depth]);
+            #[allow(clippy::cast_possible_truncation)]
+            h.update(&(b as u16).to_le_bytes());
+            h.update_ranges_body(&field_ctx_buckets[b]);
+            h.update_ranges_body(&field_live_buckets[b]);
+            let active = &per_bucket_texts[b];
+            h.update_uleb_usize(active.len());
+            for (text_idx, five_ranges) in active {
+                let segs = &decoded_paths[*text_idx];
+                h.update_uleb_usize(segs.len());
+                for seg in segs {
+                    h.update_uleb_usize(seg.len());
+                    h.update(seg.as_bytes());
+                }
+                for ranges in five_ranges {
+                    h.update_ranges_body(ranges);
+                }
             }
-            for ranges in five_ranges {
-                h.update_ranges_body(ranges);
-            }
+            leaves.push(h.finalize());
         }
-        leaves.push(h.finalize());
-    }
 
-    ContextMerkle::from_leaf_hashes(depth, &leaves)
+        ContextMerkle::from_leaf_hashes(depth, &leaves)
+    }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn fugue_ctxs_have_bucket(ctxs: &[&CausalContext], depth: u8, bucket: u16) -> bool {
+    for ctx in ctxs {
+        for &(r, _, _) in ctx.ranges() {
+            if bucket_of(r, depth) == bucket {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fugue_digest_has_bucket(fd: &FugueDigest, depth: u8, bucket: u16) -> bool {
+    fugue_ctxs_have_bucket(&[&fd.ctx, &fd.deleted, &fd.cleared_ro], depth, bucket)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn bucketize_context(ctx: &CausalContext, depth: u8, buckets: &mut [Vec<(ReplicaId, u64, u64)>]) {
     let mut last: Option<(ReplicaId, usize)> = None;
     for &(r, lo, hi) in ctx.ranges() {
@@ -1460,13 +1971,45 @@ fn bucketize_context(ctx: &CausalContext, depth: u8, buckets: &mut [Vec<(Replica
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn select_doc_digest_buckets(
+    digest: &DocDigest,
+    depth: u8,
+    buckets: &[u16],
+    exclude: bool,
+) -> DocDigest {
+    let fields = CausalDigest {
+        ctx: digest.fields.ctx.select_buckets(depth, buckets, exclude),
+        live: digest.fields.live.select_buckets(depth, buckets, exclude),
+    };
+    let mut texts = Vec::new();
+    for (p, fd) in &digest.texts {
+        let sub = if exclude {
+            Fugue::<char>::exclude_digest_buckets(fd, depth, buckets)
+        } else {
+            Fugue::<char>::filter_digest_buckets(fd, depth, buckets)
+        };
+        if !sub.is_empty() {
+            texts.push((p.clone(), sub));
+        }
+    }
+    DocDigest { fields, texts }
+}
+
 impl SyncableCrdt for DocMap {
     fn state_version(&self) -> u64 {
         Self::state_version(self)
     }
 
     fn merkle_tree(&self, depth: u8) -> Result<ContextMerkle, SyncError> {
-        build_doc_merkle(depth, &self.digest())
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.merkle_tree_direct(depth)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            build_doc_merkle(depth, &self.digest())
+        }
     }
 
     fn merkle_of_digest(depth: u8, digest: &DocDigest) -> Result<ContextMerkle, SyncError> {
@@ -1474,33 +2017,11 @@ impl SyncableCrdt for DocMap {
     }
 
     fn filter_digest_buckets(digest: &DocDigest, depth: u8, buckets: &[u16]) -> DocDigest {
-        let fields = CausalDigest {
-            ctx: digest.fields.ctx.filter_buckets(depth, buckets),
-            live: digest.fields.live.filter_buckets(depth, buckets),
-        };
-        let mut texts = Vec::new();
-        for (p, fd) in &digest.texts {
-            let filtered = Fugue::<char>::filter_digest_buckets(fd, depth, buckets);
-            if !filtered.is_empty() {
-                texts.push((p.clone(), filtered));
-            }
-        }
-        DocDigest { fields, texts }
+        select_doc_digest_buckets(digest, depth, buckets, false)
     }
 
     fn exclude_digest_buckets(digest: &DocDigest, depth: u8, buckets: &[u16]) -> DocDigest {
-        let fields = CausalDigest {
-            ctx: digest.fields.ctx.exclude_buckets(depth, buckets),
-            live: digest.fields.live.exclude_buckets(depth, buckets),
-        };
-        let mut texts = Vec::new();
-        for (p, fd) in &digest.texts {
-            let excluded = Fugue::<char>::exclude_digest_buckets(fd, depth, buckets);
-            if !excluded.is_empty() {
-                texts.push((p.clone(), excluded));
-            }
-        }
-        DocDigest { fields, texts }
+        select_doc_digest_buckets(digest, depth, buckets, true)
     }
 
     fn union_digests(a: &DocDigest, b: &DocDigest) -> DocDigest {
@@ -1508,48 +2029,66 @@ impl SyncableCrdt for DocMap {
             ctx: a.fields.ctx.union(&b.fields.ctx),
             live: a.fields.live.union(&b.fields.live),
         };
-        let mut texts: Vec<(Vec<u8>, FugueDigest)> =
-            Vec::with_capacity(a.texts.len().max(b.texts.len()));
-        let (mut ia, mut ib) = (0usize, 0usize);
-        while ia < a.texts.len() || ib < b.texts.len() {
-            match (a.texts.get(ia), b.texts.get(ib)) {
-                (Some((pa, fa)), Some((pb, fb))) => match pa.cmp(pb) {
-                    Ordering::Less => {
+        #[cfg(target_arch = "wasm32")]
+        let texts = {
+            let mut merged = a.texts.clone();
+            for (pb, fb) in &b.texts {
+                if fb.is_empty() {
+                    continue;
+                }
+                match merged.binary_search_by(|(p, _)| p.as_slice().cmp(pb.as_slice())) {
+                    Ok(idx) => merged[idx].1 = Fugue::<char>::union_digests(&merged[idx].1, fb),
+                    Err(idx) => merged.insert(idx, (pb.clone(), fb.clone())),
+                }
+            }
+            merged
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let texts = {
+            let mut texts: Vec<(Vec<u8>, FugueDigest)> =
+                Vec::with_capacity(a.texts.len().max(b.texts.len()));
+            let (mut ia, mut ib) = (0usize, 0usize);
+            while ia < a.texts.len() || ib < b.texts.len() {
+                match (a.texts.get(ia), b.texts.get(ib)) {
+                    (Some((pa, fa)), Some((pb, fb))) => match pa.cmp(pb) {
+                        Ordering::Less => {
+                            if !fa.is_empty() {
+                                texts.push((pa.clone(), fa.clone()));
+                            }
+                            ia += 1;
+                        }
+                        Ordering::Greater => {
+                            if !fb.is_empty() {
+                                texts.push((pb.clone(), fb.clone()));
+                            }
+                            ib += 1;
+                        }
+                        Ordering::Equal => {
+                            let u = Fugue::<char>::union_digests(fa, fb);
+                            if !u.is_empty() {
+                                texts.push((pa.clone(), u));
+                            }
+                            ia += 1;
+                            ib += 1;
+                        }
+                    },
+                    (Some((pa, fa)), None) => {
                         if !fa.is_empty() {
                             texts.push((pa.clone(), fa.clone()));
                         }
                         ia += 1;
                     }
-                    Ordering::Greater => {
+                    (None, Some((pb, fb))) => {
                         if !fb.is_empty() {
                             texts.push((pb.clone(), fb.clone()));
                         }
                         ib += 1;
                     }
-                    Ordering::Equal => {
-                        let u = Fugue::<char>::union_digests(fa, fb);
-                        if !u.is_empty() {
-                            texts.push((pa.clone(), u));
-                        }
-                        ia += 1;
-                        ib += 1;
-                    }
-                },
-                (Some((pa, fa)), None) => {
-                    if !fa.is_empty() {
-                        texts.push((pa.clone(), fa.clone()));
-                    }
-                    ia += 1;
+                    (None, None) => break,
                 }
-                (None, Some((pb, fb))) => {
-                    if !fb.is_empty() {
-                        texts.push((pb.clone(), fb.clone()));
-                    }
-                    ib += 1;
-                }
-                (None, None) => break,
             }
-        }
+            texts
+        };
         DocDigest { fields, texts }
     }
 

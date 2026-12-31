@@ -184,41 +184,84 @@ impl ContextMerkle {
         let ctx_count = u8::try_from(contexts.len()).map_err(|_| SyncError::ProtocolViolation)?;
         let leaf_count = 1usize << depth;
 
-        let mut leaf_hashers: Vec<Sha256> = Vec::with_capacity(leaf_count);
-        for b in 0..leaf_count {
-            let mut h = Sha256::new();
-            h.update(LEAF_DOMAIN);
-            h.update(&[target_tag as u8, depth]);
-            #[allow(clippy::cast_possible_truncation)]
-            h.update(&(b as u16).to_le_bytes());
-            h.update(&[ctx_count]);
-            leaf_hashers.push(h);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let leaf_offset = leaf_count - 1;
+            let mut nodes = vec![[0u8; 32]; leaf_offset + leaf_count];
+            for b in 0..leaf_count {
+                #[allow(clippy::cast_possible_truncation)]
+                let b16 = b as u16;
+                let mut h = Sha256::new();
+                h.update(LEAF_DOMAIN);
+                h.update(&[target_tag as u8, depth]);
+                h.update(&b16.to_le_bytes());
+                h.update(&[ctx_count]);
+                for ctx in contexts {
+                    h.update_ranges_for_bucket(ctx.ranges(), depth, b16);
+                }
+                nodes[leaf_offset + b] = h.finalize();
+            }
+            Ok(Self::finish_internal_nodes(depth, nodes))
         }
 
-        let mut buckets: Vec<Vec<(ReplicaId, u64, u64)>> = vec![Vec::new(); leaf_count];
-        for ctx in contexts {
-            for b in &mut buckets {
-                b.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut leaf_hashers: Vec<Sha256> = Vec::with_capacity(leaf_count);
+            for b in 0..leaf_count {
+                let mut h = Sha256::new();
+                h.update(LEAF_DOMAIN);
+                h.update(&[target_tag as u8, depth]);
+                #[allow(clippy::cast_possible_truncation)]
+                h.update(&(b as u16).to_le_bytes());
+                h.update(&[ctx_count]);
+                leaf_hashers.push(h);
             }
-            let mut last: Option<(ReplicaId, usize)> = None;
-            for &(r, lo, hi) in ctx.ranges() {
-                let b_idx = match last {
-                    Some((lr, lb)) if lr == r => lb,
-                    _ => {
-                        let b = usize::from(bucket_of(r, depth));
-                        last = Some((r, b));
-                        b
-                    }
-                };
-                buckets[b_idx].push((r, lo, hi));
+
+            let mut buckets: Vec<Vec<(ReplicaId, u64, u64)>> = vec![Vec::new(); leaf_count];
+            for ctx in contexts {
+                for b in &mut buckets {
+                    b.clear();
+                }
+                let mut last: Option<(ReplicaId, usize)> = None;
+                for &(r, lo, hi) in ctx.ranges() {
+                    let b_idx = match last {
+                        Some((lr, lb)) if lr == r => lb,
+                        _ => {
+                            let b = usize::from(bucket_of(r, depth));
+                            last = Some((r, b));
+                            b
+                        }
+                    };
+                    buckets[b_idx].push((r, lo, hi));
+                }
+                for (h, ranges) in leaf_hashers.iter_mut().zip(&buckets) {
+                    h.update_ranges_body(ranges);
+                }
             }
-            for (h, ranges) in leaf_hashers.iter_mut().zip(&buckets) {
-                h.update_ranges_body(ranges);
+
+            let leaves: Vec<[u8; 32]> = leaf_hashers.into_iter().map(Sha256::finalize).collect();
+            Self::from_leaf_hashes(depth, &leaves)
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(crate) fn finish_internal_nodes(depth: u8, mut nodes: Vec<[u8; 32]>) -> Self {
+        for level in (0..depth).rev() {
+            let level_start = (1usize << level) - 1;
+            let level_len = 1usize << level;
+            for pos in 0..level_len {
+                let idx = level_start + pos;
+                let mut h = Sha256::new();
+                h.update(NODE_DOMAIN);
+                h.update(&[level]);
+                #[allow(clippy::cast_possible_truncation)]
+                h.update(&(pos as u16).to_le_bytes());
+                h.update(&nodes[2 * idx + 1]);
+                h.update(&nodes[2 * idx + 2]);
+                nodes[idx] = h.finalize();
             }
         }
-
-        let leaves: Vec<[u8; 32]> = leaf_hashers.into_iter().map(Sha256::finalize).collect();
-        Self::from_leaf_hashes(depth, &leaves)
+        Self { depth, nodes }
     }
 
     /// Builds the normative level-order internal nodes above precomputed `leaves`
@@ -236,23 +279,7 @@ impl ContextMerkle {
         let total = leaf_offset + leaf_count;
         let mut nodes = vec![[0u8; 32]; total];
         nodes[leaf_offset..].copy_from_slice(leaves);
-
-        for level in (0..depth).rev() {
-            let level_start = (1usize << level) - 1;
-            let level_len = 1usize << level;
-            for pos in 0..level_len {
-                let idx = level_start + pos;
-                let mut h = Sha256::new();
-                h.update(NODE_DOMAIN);
-                h.update(&[level]);
-                #[allow(clippy::cast_possible_truncation)]
-                h.update(&(pos as u16).to_le_bytes());
-                h.update(&nodes[2 * idx + 1]);
-                h.update(&nodes[2 * idx + 2]);
-                nodes[idx] = h.finalize();
-            }
-        }
-        Ok(Self { depth, nodes })
+        Ok(Self::finish_internal_nodes(depth, nodes))
     }
 
     /// Returns the Merkle depth (`1..=8`).
@@ -580,6 +607,22 @@ impl<K: Ord + Clone + WireAtom + SyncWeight, V: Ord + Clone + WireAtom + SyncWei
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn select_fugue_digest_buckets(
+    digest: &FugueDigest,
+    depth: u8,
+    buckets: &[u16],
+    exclude: bool,
+) -> FugueDigest {
+    FugueDigest {
+        ctx: digest.ctx.select_buckets(depth, buckets, exclude),
+        deleted: digest.deleted.select_buckets(depth, buckets, exclude),
+        pruned: digest.pruned.select_buckets(depth, buckets, exclude),
+        cleared_ro: digest.cleared_ro.select_buckets(depth, buckets, exclude),
+        orphans: digest.orphans.select_buckets(depth, buckets, exclude),
+    }
+}
+
 fn fugue_node_weight<T: SyncWeight>(node: &FugueNode<T>) -> usize {
     let extra = node
         .value
@@ -623,23 +666,11 @@ impl<T: Ord + Clone + WireAtom + SyncWeight> SyncableCrdt for Fugue<T> {
     }
 
     fn filter_digest_buckets(digest: &FugueDigest, depth: u8, buckets: &[u16]) -> FugueDigest {
-        FugueDigest {
-            ctx: digest.ctx.filter_buckets(depth, buckets),
-            deleted: digest.deleted.filter_buckets(depth, buckets),
-            pruned: digest.pruned.filter_buckets(depth, buckets),
-            cleared_ro: digest.cleared_ro.filter_buckets(depth, buckets),
-            orphans: digest.orphans.filter_buckets(depth, buckets),
-        }
+        select_fugue_digest_buckets(digest, depth, buckets, false)
     }
 
     fn exclude_digest_buckets(digest: &FugueDigest, depth: u8, buckets: &[u16]) -> FugueDigest {
-        FugueDigest {
-            ctx: digest.ctx.exclude_buckets(depth, buckets),
-            deleted: digest.deleted.exclude_buckets(depth, buckets),
-            pruned: digest.pruned.exclude_buckets(depth, buckets),
-            cleared_ro: digest.cleared_ro.exclude_buckets(depth, buckets),
-            orphans: digest.orphans.exclude_buckets(depth, buckets),
-        }
+        select_fugue_digest_buckets(digest, depth, buckets, true)
     }
 
     fn union_digests(a: &FugueDigest, b: &FugueDigest) -> FugueDigest {
@@ -653,11 +684,15 @@ impl<T: Ord + Clone + WireAtom + SyncWeight> SyncableCrdt for Fugue<T> {
     }
 
     fn digest_all_replicas_in_buckets(digest: &FugueDigest, depth: u8, buckets: &[u16]) -> bool {
-        digest.ctx.all_replicas_in_buckets(depth, buckets)
-            && digest.deleted.all_replicas_in_buckets(depth, buckets)
-            && digest.pruned.all_replicas_in_buckets(depth, buckets)
-            && digest.cleared_ro.all_replicas_in_buckets(depth, buckets)
-            && digest.orphans.all_replicas_in_buckets(depth, buckets)
+        [
+            &digest.ctx,
+            &digest.deleted,
+            &digest.pruned,
+            &digest.cleared_ro,
+            &digest.orphans,
+        ]
+        .iter()
+        .all(|c| c.all_replicas_in_buckets(depth, buckets))
     }
 
     fn sync_weight(&self) -> usize {

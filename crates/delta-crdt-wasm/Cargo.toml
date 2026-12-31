@@ -5,10 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Compact (<60 KiB) zero-dependency WebAssembly C-ABI bindings for delta-crdt."
+description = "Compact (<60 KiB) and full feature-gated zero-dependency WebAssembly C-ABI bindings for delta-crdt."
 
 [lib]
 crate-type = ["cdylib"]
+
+[features]
+default = []
+sync-slice = []
+doc = []
+storage = []
+full = ["sync-slice", "doc", "storage"]
 
 [dependencies]
 delta-crdt = { path = "../delta-crdt", default-features = false }
