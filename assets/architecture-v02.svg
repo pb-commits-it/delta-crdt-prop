@@ -111,7 +111,7 @@
   <text class="h2" x="512" y="360">Full WASM (--features full)</text>
   <rect class="badge-purple" x="716" y="346" width="216" height="20" rx="5" />
   <text class="badge-text" x="726" y="360">&lt;= 90 KiB stable / &lt;= 96 KiB MSRV</text>
-  <text class="mono" x="512" y="382">stable: 92,004 B (gzip 42,789 B) · MSRV: 94,987 B</text>
+  <text class="mono" x="512" y="382">stable: 92,043 B (gzip 42,809 B) · MSRV: 95,016 B</text>
   <text class="body" x="512" y="401">All compact ops + sync-slice (OP_DIGEST/DELTA_SINCE_BUCKETS)</text>
   <text class="body" x="512" y="418">DocMap + DocStabilityTracker (junk-path anti-starvation)</text>
   <text class="mono" x="512" y="438">In-place Snapshot · O(1) DeltaLog append · &gt;1 MiB segment replay</text>
@@ -125,7 +125,7 @@
   <text class="h2" x="48" y="520">ts/ — TypeScript SDK v0.2.0 (0 runtime deps, strict + erasableSyntaxOnly)</text>
   <text class="body" x="48" y="540">Auto-detects runtime.capabilities · DocMapHandle · DocStabilityTrackerHandle · DeltaLogAppender</text>
   <text class="body" x="48" y="558">SyncFrameCodec (0x09) + syncHandles (4-ary Probe + Ack continuation / compact fallback)</text>
-  <text class="mono" x="48" y="576">Strict UTF-16 validation · 2-pass verified &gt;1 MiB log replay · 51 Node WASM tests</text>
+  <text class="mono" x="48" y="576">Strict UTF-16 validation · 2-pass verified &gt;1 MiB log replay · 52 Node WASM tests</text>
 
   <rect class="sim-box" x="652" y="496" width="296" height="96" />
   <text class="h2" x="668" y="520">crates/delta-crdt-sim</text>

@@ -1812,14 +1812,13 @@ impl JoinSemilattice for DocMap {
         self.fields.join(&other.fields);
 
         let joined_in_place = if let [(pb, fb)] = other.texts.as_slice() {
-            if fb.is_bottom() {
-                true
-            } else if let Ok(idx) = self.find_text(pb) {
-                self.texts[idx].1.join(fb);
-                true
-            } else {
-                false
+            if !fb.is_bottom() {
+                match self.find_text(pb) {
+                    Ok(idx) => self.texts[idx].1.join(fb),
+                    Err(idx) => self.texts.insert(idx, (pb.clone(), fb.clone())),
+                }
             }
+            true
         } else {
             other.texts.is_empty()
         };
@@ -1827,7 +1826,7 @@ impl JoinSemilattice for DocMap {
             let mut a = core::mem::take(&mut self.texts).into_iter();
             let b = &other.texts;
             let mut ib = 0usize;
-            let mut merged = Vec::with_capacity(a.len().max(b.len()));
+            let mut merged = Vec::with_capacity((a.len() + b.len()).next_power_of_two());
             while let Some(ord) = match (a.as_slice().first(), b.get(ib)) {
                 (Some((pa, _)), Some((pb, _))) => Some(pa.cmp(pb)),
                 (Some(_), None) => Some(Ordering::Less),

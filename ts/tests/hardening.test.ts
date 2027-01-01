@@ -1451,6 +1451,91 @@ test("DocMap WASM 1-char remote text delta into 5,000-text doc does not deep-clo
   }
 });
 
+function buildDocMapTextBatch(
+  prefix: string,
+  startIdx: number,
+  count: number,
+  replica: number,
+): Uint8Array {
+  const w = new Wire(WireTag.DocMap).u8(0).u8(0).uleb(count);
+  for (let i = 0; i < count; i++) {
+    const seg = `${prefix}${String(startIdx + i).padStart(5, "0")}`;
+    w.uleb(1).uleb(seg.length);
+    for (let j = 0; j < seg.length; j++) {
+      w.u8(seg.charCodeAt(j));
+    }
+    w.u8(1).uleb(replica).u8(1).u8(1).u8(1); // ctx: [(replica, 1..=1)]
+    w.u8(0).u8(0).u8(0); // deleted, pruned, cleared_ro
+    w.u8(1).dot(replica, 1).optDot(null).u8(1).optDot(null).u8(1).uleb(0x78);
+  }
+  return w.done();
+}
+
+test("DocMap WASM 50,000-text join never traps on consecutive single-text, multi-text, or alternating additions", async () => {
+  const victimRt = await loadFullRuntime();
+  const peerRt = await loadFullRuntime();
+  const victim = victimRt.createDocMap();
+  const peer = peerRt.createDocMap();
+  try {
+    // Grow victim to 50,000 peer-added texts via two ordinary <= 1 MiB deltas.
+    const batch1 = buildDocMapTextBatch("m", 0, 34_000, 1);
+    const batch2 = buildDocMapTextBatch("m", 34_000, 16_000, 1);
+    assert.ok(batch1.byteLength < MAX_INPUT_BYTES);
+    assert.ok(batch2.byteLength < MAX_INPUT_BYTES);
+    victim.applyDelta(batch1);
+    victim.applyDelta(batch2);
+    assert.equal(victim.len(), 50_000);
+
+    // 1. Apply 20 consecutive small single-text deltas adding new paths (front, middle, back).
+    const singlePaths: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const tag = i % 3 === 0 ? "a" : i % 3 === 1 ? "m25000_" : "z";
+      const seg = `${tag}s${String(i).padStart(2, "0")}`;
+      singlePaths.push(seg);
+      const d = peer.textInsert(2n, [seg], 0, "S");
+      assert.ok(d.byteLength <= 64, `unexpected single-text delta size ${d.byteLength}`);
+      victim.applyDelta(d);
+    }
+    assert.equal(victimRt.isDead, false);
+
+    // 2. Alternate 20 rounds of (1-text new, 2-text new) exercising both the in-place
+    //    fast path and the full two-pointer merge at >= 50,000 texts without trapping.
+    const altPaths: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const s0 = `a_alt1_${String(i).padStart(2, "0")}`;
+      altPaths.push(s0);
+      const d1 = peer.textInsert(2n, [s0], 0, "A");
+      assert.ok(d1.byteLength <= 64, `unexpected 1-text delta size ${d1.byteLength}`);
+      victim.applyDelta(d1);
+
+      const tmp = peerRt.createDocMap();
+      const s1 = `a_alt2_${String(i).padStart(2, "0")}`;
+      const s2 = `z_alt2_${String(i).padStart(2, "0")}`;
+      altPaths.push(s1, s2);
+      tmp.textInsert(3n, [s1], 0, "P");
+      tmp.textInsert(3n, [s2], 0, "Q");
+      const d2 = tmp.encode();
+      tmp.free();
+      assert.ok(d2.byteLength <= 96, `unexpected 2-text delta size ${d2.byteLength}`);
+      victim.applyDelta(d2);
+    }
+
+    assert.equal(victimRt.isDead, false);
+    assert.equal(victim.len(), 50_000 + singlePaths.length + altPaths.length);
+    assert.equal(victim.textString(["m00000"]), "x");
+    assert.equal(victim.textString(["m49999"]), "x");
+    assert.equal(victim.textString([singlePaths[0]!]), "S");
+    assert.equal(victim.textString([singlePaths[singlePaths.length - 1]!]), "S");
+    assert.equal(victim.textString([altPaths[0]!]), "A");
+    assert.equal(victim.textString([altPaths[altPaths.length - 1]!]), "Q");
+  } finally {
+    if (!victimRt.isDead) {
+      victim.free();
+    }
+    peer.free();
+  }
+});
+
 test("DeltaLogPartialReplayError exposes exact reached head when single-frame apply exhausts heap", async () => {
   const srcRt = await loadFullRuntime();
   const app = srcRt.createDeltaLogAppender(WireTag.LwwMap, 0n);
