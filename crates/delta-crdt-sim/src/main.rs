@@ -178,7 +178,7 @@ fn cmd_byzantine_proof(args: &[String]) -> Result<ExitCode, String> {
             cfg.peers
         ));
     }
-    if cfg.byzantine_peers < 1 || cfg.byzantine_peers + 2 > cfg.peers {
+    if cfg.byzantine_peers < 1 || cfg.byzantine_peers.saturating_add(2) > cfg.peers {
         return Err(format!(
             "--byzantine must be in 1..={} for --peers {} (got {})",
             cfg.peers - 2,

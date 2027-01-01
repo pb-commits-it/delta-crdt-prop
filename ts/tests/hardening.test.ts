@@ -1366,6 +1366,91 @@ test("DocMap WASM text join and deltaSinceBuckets reconstruct stay linear on fro
   }
 });
 
+test("DocMap WASM 1-char remote text delta into 5,000-text doc does not deep-clone existing texts", async () => {
+  const n = 5_000;
+  const smallRt = await loadFullRuntime();
+  const buildRt = await loadFullRuntime();
+  const cleanRt = await loadFullRuntime();
+  const smallDoc = smallRt.createDocMap();
+  const largeLocal = buildRt.createDocMap();
+  const largeClean = cleanRt.createDocMap();
+  const peer = buildRt.createDocMap();
+  try {
+    smallDoc.textInsert(1n, ["t_00000"], 0, "0123456789");
+    for (let i = 0; i < n; i++) {
+      largeLocal.textInsert(
+        1n,
+        [`t_${String(i).padStart(5, "0")}`],
+        0,
+        "0123456789",
+      );
+    }
+    const bulkState = largeLocal.encode();
+    largeClean.applyDelta(bulkState);
+    assert.equal(largeClean.len(), n);
+
+    const existingDeltas: Uint8Array[] = [];
+    const newFrontDeltas: Uint8Array[] = [];
+    const multiTextDeltas: Uint8Array[] = [];
+    for (let k = 0; k < 5; k++) {
+      existingDeltas.push(peer.textInsert(2n, ["t_00000"], 0, String(k)));
+      newFrontDeltas.push(
+        peer.textInsert(3n, [`a_new_${String(k)}`], 0, String(k)),
+      );
+      const tmpPeer = buildRt.createDocMap();
+      tmpPeer.textInsert(BigInt(4 + k), ["t_00001"], 0, String(k));
+      tmpPeer.textInsert(BigInt(4 + k), ["t_00002"], 0, String(k));
+      multiTextDeltas.push(tmpPeer.encode());
+      tmpPeer.free();
+    }
+
+    const measureMedianMs = (
+      target: typeof smallDoc,
+      deltas: readonly Uint8Array[],
+    ): number => {
+      const times: number[] = [];
+      for (const d of deltas) {
+        const t0 = performance.now();
+        target.applyDelta(d);
+        times.push(performance.now() - t0);
+      }
+      times.sort((a, b) => a - b);
+      return times[Math.floor(times.length / 2)]!;
+    };
+
+    const smallMedian = measureMedianMs(smallDoc, existingDeltas);
+    const largeLocalMedian = measureMedianMs(largeLocal, existingDeltas);
+    const largeCleanMedian = measureMedianMs(largeClean, existingDeltas);
+    const largeNewFrontMedian = measureMedianMs(largeClean, newFrontDeltas);
+    const largeMultiMedian = measureMedianMs(largeClean, multiTextDeltas);
+
+    // Every 1-char existing-path edit must remain sub-5ms (no full-document clone).
+    assert.ok(
+      largeCleanMedian < 5 && largeLocalMedian < 5,
+      `1-char existing-path edit too slow on ${n}-text doc: clean=${largeCleanMedian.toFixed(3)}ms local=${largeLocalMedian.toFixed(3)}ms small=${smallMedian.toFixed(3)}ms`,
+    );
+    // Full move-based merge (brand-new front-sorting path & multi-text delta) must also avoid deep-cloning.
+    assert.ok(
+      largeNewFrontMedian < 15 && largeMultiMedian < 15,
+      `move-based merge too slow on ${n}-text doc: newFront=${largeNewFrontMedian.toFixed(3)}ms multi=${largeMultiMedian.toFixed(3)}ms`,
+    );
+
+    // Verify exact merged state matches the 1-text baseline.
+    assert.equal(largeClean.len(), n + 5);
+    assert.equal(smallDoc.textString(["t_00000"]), "012345678943210");
+    assert.equal(largeClean.textString(["t_00000"]), smallDoc.textString(["t_00000"]));
+    assert.equal(largeLocal.textString(["t_00000"]), smallDoc.textString(["t_00000"]));
+    assert.equal(largeClean.textString(["a_new_0"]), "0");
+    assert.equal(largeClean.textString(["t_00001"])?.length, 15);
+    assert.equal(largeClean.textString(["t_00002"])?.length, 15);
+  } finally {
+    smallDoc.free();
+    largeLocal.free();
+    largeClean.free();
+    peer.free();
+  }
+});
+
 test("DeltaLogPartialReplayError exposes exact reached head when single-frame apply exhausts heap", async () => {
   const srcRt = await loadFullRuntime();
   const app = srcRt.createDeltaLogAppender(WireTag.LwwMap, 0n);

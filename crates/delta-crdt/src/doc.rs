@@ -1811,97 +1811,44 @@ impl JoinSemilattice for DocMap {
         }
         self.fields.join(&other.fields);
 
-        #[cfg(target_arch = "wasm32")]
-        if !other.texts.is_empty() {
-            let a = &self.texts;
-            let b = &other.texts;
-            let mut merged = Vec::new();
-            let (mut ia, mut ib) = (0usize, 0usize);
-            while ia < a.len() || ib < b.len() {
-                let ord = if ib >= b.len() {
-                    Ordering::Less
-                } else if ia >= a.len() {
-                    Ordering::Greater
-                } else {
-                    a[ia].0.cmp(&b[ib].0)
-                };
-                let (key, opt_a, opt_b) = match ord {
-                    Ordering::Less => {
-                        let r = (&a[ia].0, Some(&a[ia].1), None);
-                        ia += 1;
-                        r
-                    }
-                    Ordering::Greater => {
-                        let r = (&b[ib].0, None, Some(&b[ib].1));
-                        ib += 1;
-                        r
-                    }
-                    Ordering::Equal => {
-                        let r = (&a[ia].0, Some(&a[ia].1), Some(&b[ib].1));
-                        ia += 1;
-                        ib += 1;
-                        r
-                    }
-                };
-                let Some(base) = opt_a.or(opt_b) else {
-                    continue;
-                };
-                let mut f = base.clone();
-                if let (Some(_), Some(fb)) = (opt_a, opt_b) {
-                    f.join(fb);
-                }
-                if !f.is_bottom() {
-                    merged.push((key.clone(), f));
-                }
+        let joined_in_place = if let [(pb, fb)] = other.texts.as_slice() {
+            if fb.is_bottom() {
+                true
+            } else if let Ok(idx) = self.find_text(pb) {
+                self.texts[idx].1.join(fb);
+                true
+            } else {
+                false
             }
-            self.texts = merged;
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        if !other.texts.is_empty() {
-            let a = core::mem::take(&mut self.texts);
+        } else {
+            other.texts.is_empty()
+        };
+        if !joined_in_place {
+            let mut a = core::mem::take(&mut self.texts).into_iter();
             let b = &other.texts;
-            let mut merged: Vec<(Vec<u8>, Fugue<char>)> = Vec::with_capacity(a.len().max(b.len()));
-            let mut iter_a = a.into_iter().peekable();
-            let mut idx_b = 0usize;
-
-            while iter_a.peek().is_some() || idx_b < b.len() {
-                match (iter_a.peek(), b.get(idx_b)) {
-                    (Some((pa, _)), Some((pb, _))) => match pa.cmp(pb) {
-                        Ordering::Less => {
-                            if let Some(entry) = iter_a.next() {
-                                merged.push(entry);
-                            }
-                        }
-                        Ordering::Greater => {
-                            let (pb_k, fb) = &b[idx_b];
-                            if !fb.is_bottom() {
-                                merged.push((pb_k.clone(), fb.clone()));
-                            }
-                            idx_b += 1;
-                        }
-                        Ordering::Equal => {
-                            if let Some((pa_k, mut fa)) = iter_a.next() {
-                                fa.join(&b[idx_b].1);
-                                if !fa.is_bottom() {
-                                    merged.push((pa_k, fa));
-                                }
-                            }
-                            idx_b += 1;
-                        }
-                    },
-                    (Some(_), None) => {
-                        if let Some(entry) = iter_a.next() {
-                            merged.push(entry);
-                        }
-                    }
-                    (None, Some((pb_k, fb))) => {
+            let mut ib = 0usize;
+            let mut merged = Vec::with_capacity(a.len().max(b.len()));
+            while let Some(ord) = match (a.as_slice().first(), b.get(ib)) {
+                (Some((pa, _)), Some((pb, _))) => Some(pa.cmp(pb)),
+                (Some(_), None) => Some(Ordering::Less),
+                (None, Some(_)) => Some(Ordering::Greater),
+                (None, None) => None,
+            } {
+                if ord == Ordering::Greater {
+                    if let Some((pb, fb)) = b.get(ib) {
                         if !fb.is_bottom() {
-                            merged.push((pb_k.clone(), fb.clone()));
+                            merged.push((pb.clone(), fb.clone()));
                         }
-                        idx_b += 1;
                     }
-                    (None, None) => break,
+                    ib += 1;
+                } else if let Some((pa, mut fa)) = a.next() {
+                    if ord == Ordering::Equal {
+                        if let Some((_, fb)) = b.get(ib) {
+                            fa.join(fb);
+                        }
+                        ib += 1;
+                    }
+                    merged.push((pa, fa));
                 }
             }
             self.texts = merged;

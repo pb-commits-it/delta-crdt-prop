@@ -117,6 +117,20 @@ fn cli_rejects_invalid_peers_byzantine_and_percentages_with_exit_code_two() {
         &["byzantine-proof", "--peers", "3"],
         &["byzantine-proof", "--peers", "4", "--byzantine", "0"],
         &["byzantine-proof", "--peers", "4", "--byzantine", "3"],
+        &[
+            "byzantine-proof",
+            "--peers",
+            "8",
+            "--byzantine",
+            "18446744073709551615",
+        ],
+        &[
+            "byzantine-proof",
+            "--peers",
+            "8",
+            "--byzantine",
+            "18446744073709551614",
+        ],
         &["byzantine-proof", "--drop-pct", "101"],
         &["byzantine-proof", "--dup-pct", "101"],
     ];

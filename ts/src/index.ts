@@ -1999,6 +1999,17 @@ export abstract class BaseCrdtHandle {
       throw err;
     }
 
+    if (
+      totalApplied !== verifiedFrames.length ||
+      applyHead.seq !== verifyHead.seq ||
+      !bytesEqual(applyHead.chainHash, verifyHead.chainHash)
+    ) {
+      throw new DeltaCrdtError(
+        WasmErrorCode.WireDecode,
+        "replayDeltaLog: applied head diverged from verified head",
+      );
+    }
+
     return {
       appliedRecords: totalApplied,
       head: applyHead,

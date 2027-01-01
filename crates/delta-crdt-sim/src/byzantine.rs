@@ -809,7 +809,7 @@ fn summarize_full_state<T: WireEncode + PartialEq>(
 pub fn run_byzantine_proof(cfg: &ByzantineConfig) -> ByzantineReport {
     assert!(cfg.peers >= 4, "peers must be >= 4");
     assert!(
-        cfg.byzantine_peers >= 1 && cfg.byzantine_peers + 2 <= cfg.peers,
+        cfg.byzantine_peers >= 1 && cfg.byzantine_peers.saturating_add(2) <= cfg.peers,
         "byzantine_peers must be in 1..=peers-2"
     );
 

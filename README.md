@@ -1,6 +1,6 @@
 # `delta-crdt-prop`
 
-Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, `Fugue` maximal-non-interleaving sequence/text, and nested composable `DocMap` documents) with Merkle anti-entropy (`ContextMerkle` + `SyncSession`) and offline persistence (`Snapshot` + `DeltaLog`). The `#![no_std]` + `alloc` Rust core (`crates/delta-crdt` and `crates/delta-crdt-sim` enforce `#![forbid(unsafe_code)]`, MSRV `1.85.0`) compiles to native Rust and split WebAssembly artifacts: a compact default `< 60 KiB` raw `.wasm` (`57,620` B ≈ `56.27 KiB` raw / `26.88 KiB` gzipped on stable; `60,320` B ≈ `58.91 KiB` on MSRV) plus a `--features full` `.wasm` (`91,758` B ≈ `89.61 KiB` on stable; `94,779` B ≈ `92.56 KiB` on MSRV) carrying bucket-scoped sync slices, `DocMap`, and storage codecs (`unsafe` is confined to `crates/delta-crdt-wasm`'s `wasm32` allocator and C-ABI boundary). Paired with a zero-runtime-dependency TypeScript SDK (`v0.2.0`), deterministic 8-peer chaos and Byzantine convergence proofs, a non-vacuous 14-tag wire/lattice fuzzer, and an `O(n log n)` scaling & adversarial CPU-cost suite.
+Zero-dependency causal delta-state CRDT library (`AW-ORSet`, `MV-Register`, `LWW-Map`, `Fugue` maximal-non-interleaving sequence/text, and nested composable `DocMap` documents) with Merkle anti-entropy (`ContextMerkle` + `SyncSession`) and offline persistence (`Snapshot` + `DeltaLog`). The `#![no_std]` + `alloc` Rust core (`crates/delta-crdt` and `crates/delta-crdt-sim` enforce `#![forbid(unsafe_code)]`, MSRV `1.85.0`) compiles to native Rust and split WebAssembly artifacts: a compact default `< 60 KiB` raw `.wasm` (`57,620` B ≈ `56.27 KiB` raw / `26.88 KiB` gzipped on stable; `60,320` B ≈ `58.91 KiB` on MSRV) plus a `--features full` `.wasm` (`92,004` B ≈ `89.85 KiB` on stable; `94,987` B ≈ `92.76 KiB` on MSRV) carrying bucket-scoped sync slices, `DocMap`, and storage codecs (`unsafe` is confined to `crates/delta-crdt-wasm`'s `wasm32` allocator and C-ABI boundary). Paired with a zero-runtime-dependency TypeScript SDK (`v0.2.0`), deterministic 8-peer chaos and Byzantine convergence proofs, a non-vacuous 14-tag wire/lattice fuzzer, and an `O(n log n)` scaling & adversarial CPU-cost suite.
 
 ![delta-crdt-prop v0.2.0 layered architecture](assets/architecture-v02.svg)
 
@@ -124,8 +124,8 @@ All measurements below are **CPU-only** on one Linux `x86_64` host (`AMD Ryzen 7
 |---|---|---:|---:|---|
 | Compact (`delta_crdt_wasm.opt.wasm`) | Rust `1.100.1` (`stable`) | **`57,620` B** (`56.27 KiB`) | `27,529` B (`26.88 KiB`) | PASS (`< 61,440 B`, `3,820 B` left) |
 | Compact (`delta_crdt_wasm.msrv.opt.wasm`) | Rust `1.85.0` (MSRV) | **`60,320` B** (`58.91 KiB`) | `28,576` B (`27.91 KiB`) | PASS (`< 61,440 B`, `1,120 B` left) |
-| Full (`delta_crdt_wasm_full.opt.wasm`) | Rust `1.100.1` (`stable`) | **`91,758` B** (`89.61 KiB`) | `42,630` B (`41.63 KiB`) | PASS (`<= 92,160 B`, `402 B` left) |
-| Full (`delta_crdt_wasm_full.msrv.opt.wasm`) | Rust `1.85.0` (MSRV) | **`94,779` B** (`92.56 KiB`) | `43,779` B (`42.75 KiB`) | PASS (`<= 98,304 B`, `3,525 B` left) |
+| Full (`delta_crdt_wasm_full.opt.wasm`) | Rust `1.100.1` (`stable`) | **`92,004` B** (`89.85 KiB`) | `42,789` B (`41.79 KiB`) | PASS (`<= 92,160 B`, `156 B` left) |
+| Full (`delta_crdt_wasm_full.msrv.opt.wasm`) | Rust `1.85.0` (MSRV) | **`94,987` B** (`92.76 KiB`) | `43,963` B (`42.93 KiB`) | PASS (`<= 98,304 B`, `3,317 B` left) |
 
 ### 2. `O(n log n)` Scaling Throughput (`N ∈ {1k, 10k, 50k}`)
 
@@ -193,7 +193,7 @@ At `N = 10,000` live items, single-op delta compression ratios reach **5,168.5×
 
 ```bash
 # Full local verification: bash -n, rustfmt, MSRV 1.85.0 + stable clippy/tests/doctests/no_std,
-# split compact (< 60 KiB) + full WASM build gates on both toolchains, and 44 TypeScript SDK tests
+# split compact (< 60 KiB) + full WASM build gates on both toolchains, and 51 TypeScript SDK tests
 ./scripts/verify.sh
 
 # Fully offline verification (zero network, RUSTUP_AUTO_INSTALL=0, cached hash-verified tools)
